@@ -60,7 +60,7 @@ int disconnect_thread_func(SceSize args, void *argp){
 		_acquireNetworkLock();
 
 		// Send Disconnect Request Packet
-		sceNetInetSend(_metasocket, &opcode, 1, INET_MSG_DONTWAIT);
+		_metaSend(&opcode, 1);
 
 		// Free Network Lock
 		_freeNetworkLock();

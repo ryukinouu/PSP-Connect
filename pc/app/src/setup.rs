@@ -1,6 +1,6 @@
-//! Setup checks done while the PSP is in "USB Connection" (memory stick) mode:
-//! install the test app, and find ARK-4 plugins that would block the USB port.
-//! Nothing is changed without asking.
+//! Setup done while the PSP is in "USB Connection" (memory stick) mode: install
+//! the test app or PSP-Connect's files, turn PSP-Connect's game plugin on, and find
+//! ARK-4 plugins that would block the USB port. Nothing is changed without asking.
 
 use std::path::{Path, PathBuf};
 
@@ -191,15 +191,150 @@ pub fn find_usb_conflicts(drive: &PspDrive) -> Vec<UsbConflict> {
     conflicts
 }
 
-/// Turn a conflicting plugin off, keeping a backup of PLUGINS.TXT the first time.
-pub fn disable_plugin(conflict: &UsbConflict) -> std::io::Result<PathBuf> {
-    let text = std::fs::read_to_string(&conflict.plugins_txt)?;
-    let backup = conflict.plugins_txt.with_extension("TXT.pspconnect-backup");
+/// Keep a copy of PLUGINS.TXT as it was before PSP-Connect first changed it.
+fn backup_plugins_txt(plugins_txt: &Path, text: &str) -> std::io::Result<PathBuf> {
+    let backup = plugins_txt.with_extension("TXT.pspconnect-backup");
     if !backup.exists() {
         write_synced(&backup, text.as_bytes())?;
     }
+    Ok(backup)
+}
+
+/// Turn a conflicting plugin off, keeping a backup of PLUGINS.TXT the first time.
+pub fn disable_plugin(conflict: &UsbConflict) -> std::io::Result<PathBuf> {
+    let text = std::fs::read_to_string(&conflict.plugins_txt)?;
+    let backup = backup_plugins_txt(&conflict.plugins_txt, &text)?;
     write_synced(&conflict.plugins_txt, set_plugin_enabled(&text, conflict.line.line_index, false).as_bytes())?;
     Ok(backup)
+}
+
+// ---- PSP-Connect's own files -------------------------------------------------------
+
+// MEMSTICK_FILES: aemu's modules (kd/), usblink.prx (kd/) and the game plugin (SEPLUGINS/atpro.prx).
+include!(concat!(env!("OUT_DIR"), "/memstick_files.rs"));
+
+/// The game plugin as PLUGINS.TXT names it. It loads usblink.prx and aemu's modules from ms0:/kd/.
+pub const PLUGIN_PATH: &str = "ms0:/SEPLUGINS/atpro.prx";
+/// UMD and ISO games only: homebrew (such as the USB test app) keeps the USB port to itself.
+pub const PLUGIN_RUNLEVEL: &str = "umd";
+
+pub fn memstick_files_embedded() -> bool {
+    !MEMSTICK_FILES.is_empty()
+}
+
+fn memstick_path(drive: &PspDrive, rel: &str) -> PathBuf {
+    drive.root.join(rel.replace('/', "\\"))
+}
+
+/// Whether PSP-Connect's files on the memory stick match the ones built into this program.
+pub fn memstick_files_status(drive: &PspDrive) -> AppStatus {
+    let mut missing = 0;
+    let mut differ = 0;
+    for (rel, bytes) in MEMSTICK_FILES {
+        match std::fs::read(memstick_path(drive, rel)) {
+            Ok(b) if b == *bytes => {}
+            Ok(_) => differ += 1,
+            Err(_) => missing += 1,
+        }
+    }
+    if missing == MEMSTICK_FILES.len() {
+        AppStatus::Missing
+    } else if missing + differ == 0 {
+        AppStatus::UpToDate
+    } else {
+        AppStatus::Outdated
+    }
+}
+
+/// Files that exist and differ: another aemu install, or an older PSP-Connect.
+pub fn memstick_files_replaced(drive: &PspDrive) -> Vec<&'static str> {
+    MEMSTICK_FILES
+        .iter()
+        .filter(|(rel, bytes)| matches!(std::fs::read(memstick_path(drive, rel)), Ok(b) if b != *bytes))
+        .map(|(rel, _)| *rel)
+        .collect()
+}
+
+pub fn install_memstick_files(drive: &PspDrive) -> std::io::Result<()> {
+    for (rel, bytes) in MEMSTICK_FILES {
+        let path = memstick_path(drive, rel);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        write_synced(&path, bytes)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PluginState {
+    /// A line runs the plugin in UMD/ISO games.
+    Enabled,
+    /// Listed, but switched off or not for UMD/ISO games.
+    Off,
+    Missing,
+}
+
+fn same_plugin(drive: &PspDrive, dir: &Path, path: &str) -> bool {
+    let ours = resolve_plugin_path(drive, dir, PLUGIN_PATH);
+    resolve_plugin_path(drive, dir, path).to_string_lossy().eq_ignore_ascii_case(&ours.to_string_lossy())
+}
+
+fn runs_in_umd_games(runlevel: &str) -> bool {
+    matches!(runlevel.to_ascii_lowercase().as_str(), "umd" | "game" | "always")
+}
+
+pub fn plugin_state(drive: &PspDrive) -> PluginState {
+    let mut state = PluginState::Missing;
+    for txt in plugins_txt_files(drive) {
+        let Ok(text) = std::fs::read_to_string(&txt) else { continue };
+        let dir = txt.parent().unwrap_or(&drive.root).to_path_buf();
+        for line in parse_plugins_txt(&text) {
+            if same_plugin(drive, &dir, &line.path) {
+                if line.enabled && runs_in_umd_games(&line.runlevel) {
+                    return PluginState::Enabled;
+                }
+                state = PluginState::Off;
+            }
+        }
+    }
+    state
+}
+
+/// The PLUGINS.TXT text with PSP-Connect's plugin on for UMD/ISO games: an existing
+/// `umd` line for it is switched on, otherwise a line is added.
+pub fn with_plugin_enabled(text: &str, is_ours: impl Fn(&str) -> bool) -> String {
+    for line in parse_plugins_txt(text) {
+        if is_ours(&line.path) && line.runlevel.eq_ignore_ascii_case(PLUGIN_RUNLEVEL) {
+            return set_plugin_enabled(text, line.line_index, true);
+        }
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(&format!("{PLUGIN_RUNLEVEL}, {PLUGIN_PATH}, on{eol}"));
+    out
+}
+
+/// Turn PSP-Connect's plugin on in ARK-4's PLUGINS.TXT (made if there is none),
+/// keeping a backup of the file the first time. Returns the file changed.
+pub fn enable_plugin(drive: &PspDrive) -> std::io::Result<PathBuf> {
+    let txt = plugins_txt_files(drive)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| drive.root.join("SEPLUGINS").join("PLUGINS.TXT"));
+    let text = std::fs::read_to_string(&txt).unwrap_or_default();
+    if txt.exists() {
+        backup_plugins_txt(&txt, &text)?;
+    } else if let Some(dir) = txt.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let dir = txt.parent().unwrap_or(&drive.root).to_path_buf();
+    let new = with_plugin_enabled(&text, |p| same_plugin(drive, &dir, p));
+    write_synced(&txt, new.as_bytes())?;
+    Ok(txt)
 }
 
 #[cfg(test)]
@@ -240,6 +375,20 @@ mod tests {
         assert!(prx_uses_usb_port(b"....sceUsbBus_driver....PSPProjectorDriver"));
         assert!(!prx_uses_usb_port(b"....sceUsbBus_driver....PSPConnectUSBLink"));
         assert!(!prx_uses_usb_port(b"....sceDisplay_driver...."));
+    }
+
+    #[test]
+    fn adds_or_enables_our_plugin_line() {
+        let ours = |p: &str| p.eq_ignore_ascii_case(PLUGIN_PATH);
+        let added = with_plugin_enabled(SAMPLE, ours);
+        assert_eq!(added, format!("{SAMPLE}umd, ms0:/SEPLUGINS/atpro.prx, on\r\n"));
+        // Already there but off: switched on in place, nothing added.
+        let off = "umd, ms0:/seplugins/ATPRO.prx, off\n";
+        assert_eq!(with_plugin_enabled(off, ours), "umd, ms0:/seplugins/ATPRO.prx, on\n");
+        // No trailing newline, no file.
+        assert_eq!(with_plugin_enabled("vsh, a.prx, on", ours), "vsh, a.prx, on\numd, ms0:/SEPLUGINS/atpro.prx, on\n");
+        assert_eq!(with_plugin_enabled("", ours), "umd, ms0:/SEPLUGINS/atpro.prx, on\n");
+        assert!(runs_in_umd_games("game") && runs_in_umd_games("UMD") && !runs_in_umd_games("homebrew"));
     }
 
     #[test]

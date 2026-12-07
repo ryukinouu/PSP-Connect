@@ -222,6 +222,77 @@ static void copy_nickname(SceNetAdhocctlNickname *dst, SceNetAdhocctlNickname *s
 }
 
 /**
+ * Send the login packet: own MAC, nickname and game product code.
+ */
+static void _sendLogin(void)
+{
+	// Prepare Login Packet
+	SceNetAdhocctlLoginPacketC2S packet;
+	
+	// Set Packet Opcode
+	packet.base.opcode = OPCODE_LOGIN;
+	
+	// Set MAC Address (always our own; _parameter.bssid changes once in a group)
+	sceWlanGetEtherAddr((void *)packet.mac.data);
+	
+	// Set Nickname
+	copy_nickname(&packet.name, &_parameter.nickname);
+	
+	// Set Game Product ID
+	memcpy(packet.game.data, _product_code.data, ADHOCCTL_ADHOCID_LEN);
+	
+	// Acquire Network Layer Lock
+	_acquireNetworkLock();
+	
+	// Send Login Packet
+	_metaSend(&packet, sizeof(packet));
+	
+	// Free Network Layer Lock
+	_freeNetworkLock();
+}
+
+/**
+ * Lobby connection is up (_metasocket): reset state and log in.
+ */
+static void _startLobbySession(const SceNetAdhocctlAdhocId * adhoc_id)
+{
+	// Save Product Code
+	_product_code = *adhoc_id;
+	
+	// Clear Event Handler
+	memset(_event_handler, 0, sizeof(_event_handler[0]) * ADHOCCTL_MAX_HANDLER);
+	memset(_event_args, 0, sizeof(_event_args[0]) * ADHOCCTL_MAX_HANDLER);
+	
+	// Clear Internal Control Status
+	memset(&_parameter, 0, sizeof(_parameter));
+	
+	// Read PSP Player Name
+	sceUtilityGetSystemParamString(PSP_SYSTEMPARAM_ID_STRING_NICKNAME, (char *)_parameter.nickname.data, ADHOCCTL_NICKNAME_LEN);
+	sanitize_nickname(&_parameter.nickname);
+	
+	#if 0
+	// Read Adhoc Channel
+	sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_ADHOC_CHANNEL, &_parameter.channel);
+	
+	// Fake Channel Number 1 on Automatic Channel
+	if(_parameter.channel == 0) _parameter.channel = 1;
+	#else
+	// Forcing channel 1 for now
+	printk("%s: forcing channel 1 for now\n", __func__);
+	_parameter.channel = 1;
+	#endif
+
+	// Read PSP MAC Address
+	sceWlanGetEtherAddr((void *)&_parameter.bssid.mac_addr.data);
+
+	_sendLogin();
+}
+
+#ifdef PSPCONNECT
+#define LOBBY_OPEN_TIMEOUT_US 10000000
+#endif
+
+/**
  * Initialize Networking Components for Adhocctl Emulator
  * @param adhoc_id Game Product Code
  * @param server_ip Server IP
@@ -229,6 +300,19 @@ static void copy_nickname(SceNetAdhocctlNickname *dst, SceNetAdhocctlNickname *s
  */
 int _initNetwork(const SceNetAdhocctlAdhocId * adhoc_id)
 {
+	#ifdef PSPCONNECT
+	// PSP-Connect: no Wi-Fi. The lobby is reached over USB through the PC app.
+	int lobby = _metaOpen(LOBBY_OPEN_TIMEOUT_US);
+	if (lobby < 0)
+	{
+		printk("%s: lobby connection over USB failed, %d (is the PSP-Connect PC app running?)\n", __func__, lobby);
+		return -1;
+	}
+	_metasocket = lobby;
+	_startLobbySession(adhoc_id);
+	return 0;
+	#endif
+
 	// WLAN Switch Check
 	int wlan_switch_state = sceWlanGetSwitchState();
 	if (wlan_switch_state != 1)
@@ -364,58 +448,7 @@ int _initNetwork(const SceNetAdhocctlAdhocId * adhoc_id)
 			// Save Meta Socket
 			_metasocket = socket;
 			
-			// Save Product Code
-			_product_code = *adhoc_id;
-			
-			// Clear Event Handler
-			memset(_event_handler, 0, sizeof(_event_handler[0]) * ADHOCCTL_MAX_HANDLER);
-			memset(_event_args, 0, sizeof(_event_args[0]) * ADHOCCTL_MAX_HANDLER);
-			
-			// Clear Internal Control Status
-			memset(&_parameter, 0, sizeof(_parameter));
-			
-			// Read PSP Player Name
-			sceUtilityGetSystemParamString(PSP_SYSTEMPARAM_ID_STRING_NICKNAME, (char *)_parameter.nickname.data, ADHOCCTL_NICKNAME_LEN);
-			sanitize_nickname(&_parameter.nickname);
-			
-			#if 0
-			// Read Adhoc Channel
-			sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_ADHOC_CHANNEL, &_parameter.channel);
-			
-			// Fake Channel Number 1 on Automatic Channel
-			if(_parameter.channel == 0) _parameter.channel = 1;
-			#else
-			// Forcing channel 1 for now
-			printk("%s: forcing channel 1 for now\n", __func__);
-			_parameter.channel = 1;
-			#endif
-
-			// Read PSP MAC Address
-			sceWlanGetEtherAddr((void *)&_parameter.bssid.mac_addr.data);
-			
-			// Prepare Login Packet
-			SceNetAdhocctlLoginPacketC2S packet;
-			
-			// Set Packet Opcode
-			packet.base.opcode = OPCODE_LOGIN;
-			
-			// Set MAC Address
-			packet.mac = _parameter.bssid.mac_addr;
-			
-			// Set Nickname
-			copy_nickname(&packet.name, &_parameter.nickname);
-			
-			// Set Game Product ID
-			memcpy(packet.game.data, adhoc_id->data, ADHOCCTL_ADHOCID_LEN);
-			
-			// Acquire Network Layer Lock
-			_acquireNetworkLock();
-			
-			// Send Login Packet
-			sceNetInetSend(_metasocket, &packet, sizeof(packet), INET_MSG_DONTWAIT);
-			
-			// Free Network Layer Lock
-			_freeNetworkLock();
+			_startLobbySession(adhoc_id);
 			
 			// Load and start UPNP Library, optional
 			if (_upnp_uid < 0)
@@ -666,6 +699,53 @@ static int need_per_op_slowdown(){
 	return 0;
 }
 
+#ifdef PSPCONNECT
+/**
+ * Reconnect the lobby after the USB link or the PC app went away, log in again
+ * and rejoin the group (or scan) the game was in. Tried at most every 2 seconds.
+ */
+static void _lobbyReconnect(void)
+{
+	static uint64_t last_attempt = 0;
+	uint64_t now = sceKernelGetSystemTimeWide();
+	if (last_attempt != 0 && now - last_attempt < 2000000)
+		return;
+	last_attempt = now;
+
+	_acquireNetworkLock();
+	if (_metasocket >= 0)
+		printk("%s: lobby connection lost, reconnecting\n", __func__);
+	_metaClose();
+	int lobby = _metaOpen(1000000);
+	if (lobby >= 0)
+		_metasocket = lobby;
+	_freeNetworkLock();
+	if (lobby < 0)
+		return;
+
+	printk("%s: lobby connection is back, state %d\n", __func__, _thread_status);
+	_sendLogin();
+
+	if (_thread_status == ADHOCCTL_STATE_SCANNING)
+	{
+		uint8_t opcode = OPCODE_SCAN;
+		_acquireNetworkLock();
+		_metaSend(&opcode, 1);
+		_freeNetworkLock();
+	}
+	else if (_thread_status != ADHOCCTL_STATE_DISCONNECTED)
+	{
+		SceNetAdhocctlConnectPacketC2S packet;
+		memset(&packet, 0, sizeof(packet));
+		packet.base.opcode = OPCODE_CONNECT;
+		packet.group = _parameter.group_name;
+		_acquireNetworkLock();
+		_metaSend(&packet, sizeof(packet));
+		_freeNetworkLock();
+	}
+}
+#endif
+
 /**
  * Friend Finder Thread (Receives Peer Information)
  * @param args Length of argp in Bytes (Unused)
@@ -704,21 +784,30 @@ int _friendFinder(SceSize args, void * argp)
 			uint8_t opcode = OPCODE_PING;
 			
 			// Send Ping to Server
-			sceNetInetSend(_metasocket, &opcode, 1, INET_MSG_DONTWAIT);
+			_metaSend(&opcode, 1);
 		}
 		
 		// Send Chat Messages
 		while(popFromOutbox(chat.message))
 		{
 			// Send Chat to Server
-			sceNetInetSend(_metasocket, &chat, sizeof(chat), INET_MSG_DONTWAIT);
+			_metaSend(&chat, sizeof(chat));
 		}
 
 		// Wait for Incoming Data
-		int received = sceNetInetRecv(_metasocket, rx + rxpos, sizeof(rx) - rxpos, INET_MSG_DONTWAIT);
+		int received = _metaRecv(rx + rxpos, sizeof(rx) - rxpos);
 
 		// Free Network Lock
 		_freeNetworkLock();
+
+		#ifdef PSPCONNECT
+		// The USB link or the PC app went away: connect again and rejoin the group
+		if (received < 0)
+		{
+			rxpos = 0;
+			_lobbyReconnect();
+		}
+		#endif
 
 		// Some games cannot handle the disconnect signal emitted in the disconnect call
 		// half a second
@@ -1036,9 +1125,13 @@ int _friendFinder(SceSize args, void * argp)
 			lastreceptionupdate = sceKernelGetSystemTimeWide();
 			
 			// Update Reception Level
+			#ifdef PSPCONNECT
+			setReceptionPercentage(_metasocket >= 0 ? 100 : 0);
+			#else
 			union SceNetApctlInfo info;
 			if(sceNetApctlGetInfo(PSP_NET_APCTL_INFO_STRENGTH, &info) >= 0) setReceptionPercentage((int)info.strength);
 			else setReceptionPercentage(0);
+			#endif
 		}
 		
 		//	Delay Thread (10ms)

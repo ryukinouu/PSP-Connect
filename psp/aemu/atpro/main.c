@@ -68,6 +68,114 @@ int wait = 0;
 // Online Mode Switch
 int onlinemode = 0;
 
+/*
+ * PSP-Connect: the PSP reaches the internet over USB (usblink.prx and the PC
+ * app), so the position of the WLAN switch does not matter. Games and aemu are
+ * told it is on. Exported (ATPRO library) so game imports can be pointed here.
+ */
+int pspconnect_wlan_switch_state(void)
+{
+	static int logged = 0;
+	if (!logged)
+	{
+		logged = 1;
+		printk("%s: game asked, answering on\n", __func__);
+	}
+	return 1;
+}
+
+// Same for the WLAN chip's power: it is off with the switch off, and unused.
+int pspconnect_wlan_dev_is_power_on(void)
+{
+	static int logged = 0;
+	if (!logged)
+	{
+		logged = 1;
+		printk("%s: game asked, answering on\n", __func__);
+	}
+	return 1;
+}
+
+#if defined(PSPCONNECT) && defined(DEBUG)
+// Diagnostics: lists a game module's system imports (library and function NIDs),
+// to see which network and WLAN functions a game uses.
+static void pspconnect_log_imports(SceModule2 *module)
+{
+	void *stubTab = module->stub_top;
+	int stubLen = module->stub_size;
+	int i = 0;
+	printk("%s: imports of %s\n", __func__, module->modname);
+	while (i < stubLen)
+	{
+		PspModuleImport *pImp = (PspModuleImport *)(stubTab + i);
+		if (pImp->entLen == 0)
+			break;
+		if (pImp->name != NULL)
+		{
+			char line[200];
+			// at most 8 NIDs (9 chars each) per line; library names are short
+			int len = sprintf(line, "  %.40s (%d):", pImp->name, pImp->funcCount);
+			for (int j = 0; j < pImp->funcCount; j++)
+			{
+				len += sprintf(line + len, " %08X", (unsigned int)pImp->fnids[j]);
+				if ((j % 8) == 7 || j == pImp->funcCount - 1)
+				{
+					printk("%s\n", line);
+					len = sprintf(line, "   ");
+				}
+			}
+			if (pImp->funcCount == 0)
+				printk("%s\n", line);
+		}
+		i += (pImp->entLen * 4);
+	}
+}
+#endif
+
+#ifdef PSPCONNECT
+#define PSPCONNECT_USBLINK_PATH "ms0:/kd/usblink.prx"
+
+// Load usblink.prx and let it bring USB up by itself ("auto") once the bus is ready.
+// From a thread: the module manager may refuse loads while it is still starting
+// plugins (this module included), so retry for a while. aemu's modules import
+// usblink; the kernel links their imports when usblink registers its library.
+static int pspconnect_usblink_thread(SceSize args, void *argp)
+{
+	SceUID mod = -1;
+	for (int attempt = 0; attempt < 100; attempt++)
+	{
+		mod = sceKernelLoadModule(PSPCONNECT_USBLINK_PATH, 0, NULL);
+		if (mod >= 0)
+			break;
+		if (attempt == 0)
+			printk("%s: loading %s failed, 0x%x, retrying\n", __func__, PSPCONNECT_USBLINK_PATH, mod);
+		sceKernelDelayThread(100000);
+	}
+	if (mod < 0)
+	{
+		printk("%s: giving up loading %s, 0x%x\n", __func__, PSPCONNECT_USBLINK_PATH, mod);
+		sceKernelExitDeleteThread(0);
+		return 0;
+	}
+	int status = 0;
+	int result = sceKernelStartModule(mod, sizeof("auto"), "auto", &status, NULL);
+	printk("%s: usblink loaded 0x%x, started 0x%x\n", __func__, mod, result);
+	sceKernelExitDeleteThread(0);
+	return 0;
+}
+
+static void pspconnect_start_usblink(void)
+{
+	SceUID thid = sceKernelCreateThread("pspconnect_usblink", pspconnect_usblink_thread, 0x18, 0x4000, 0, NULL);
+	if (thid < 0)
+	{
+		printk("%s: creating the usblink loader thread failed, 0x%x\n", __func__, thid);
+		return;
+	}
+	sceKernelStartThread(thid, 0, NULL);
+}
+#endif
+
 // sceKernelLoadModule Stub for 1.X FW
 void * loadmodulestub = NULL;
 
@@ -2444,6 +2552,10 @@ int online_patcher(SceModule2 * module)
 
 		game_module = module;
 
+		#if defined(PSPCONNECT) && defined(DEBUG)
+		pspconnect_log_imports(module);
+		#endif
+
 		if (onlinemode)
 		{
 			printk("%s: hooking module load/unload by the game and reserving memory\n", __func__);
@@ -2742,10 +2854,23 @@ int online_patcher(SceModule2 * module)
 				if (hijack_sceNetApctlInit != NULL)
 				{
 					printk("%s: redirecting sceNetApctlInit\n", __func__);
-					hijack_sceNetApctlInit();					
+					hijack_sceNetApctlInit();
 				}else{
 					printk("%s: hijack_sceNetApctlInit is null!\n", __func__);
 				}
+
+				#ifdef PSPCONNECT
+				// No WLAN interface over USB: answer sceNetGetLocalEtherAddr from the WLAN driver
+				void (*hijack_get_ether)(void *) = (void (*)(void *))sctrlHENFindFunction("pspnet_shims", "pspnet_shims", 0x3);
+				void *get_ether = (void *)sctrlHENFindFunction("sceNet_Library", "sceNet", 0x0BF0A3AE);
+				if (hijack_get_ether != NULL && get_ether != NULL)
+				{
+					printk("%s: redirecting sceNetGetLocalEtherAddr\n", __func__);
+					hijack_get_ether(get_ether);
+				}else{
+					printk("%s: cannot redirect sceNetGetLocalEtherAddr, shim 0x%x pspnet 0x%x\n", __func__, (u32)hijack_get_ether, (u32)get_ether);
+				}
+				#endif
 			}
 			else if (strstr(module->modname, "sceNetResolver_Library"))
 			{
@@ -2761,6 +2886,12 @@ int online_patcher(SceModule2 * module)
 
 			// Lie to the game about adhoc channel for at least Ridge Racer 2
 			hook_import_bynid((SceModule *)module, "sceUtility", 0xA5DA2406, get_system_param_int);
+
+			#ifdef PSPCONNECT
+			// Games check the WLAN switch before opening their wireless modes
+			hook_import_bynid((SceModule *)module, "sceWlanDrv", 0xD7763699, pspconnect_wlan_switch_state);
+			hook_import_bynid((SceModule *)module, "sceWlanDrv", 0x93440B11, pspconnect_wlan_dev_is_power_on);
+			#endif
 
 			// Inject placeholder nickname is empty
 			hook_import_bynid((SceModule *)module, "sceUtility", 0x34B78343, get_system_param_string);
@@ -3144,11 +3275,17 @@ int module_start(SceSize args, void * argp)
 
 	load_nickname_override();
 
+	#ifdef PSPCONNECT
+	// Online over USB, whatever the WLAN switch says
+	onlinemode = 1;
+	printk("WLAN Switch: %d (PSP-Connect: online over USB)\n", sceWlanGetSwitchState());
+	#else
 	// Enable Online Mode
 	onlinemode = sceWlanGetSwitchState();
-	
+
 	// Log WLAN Switch State
 	printk("WLAN Switch: %d\n", onlinemode);
+	#endif
 	
 	if (is_vita()){
 		printk("%s: psvita detected\n", __func__);
@@ -3189,6 +3326,10 @@ int module_start(SceSize args, void * argp)
 	// Game Mode & WLAN Switch On
 	if(sceKernelInitKeyConfig() == PSP_INIT_KEYCONFIG_GAME) {
 	// if(api == 0x120 || api == 0x123 || api == 0x125) {
+		#ifdef PSPCONNECT
+		pspconnect_start_usblink();
+		#endif
+
 		if (onlinemode){
 			memlayout_hack();
 		}

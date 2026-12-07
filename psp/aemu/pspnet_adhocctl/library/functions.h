@@ -96,6 +96,16 @@ void _acquireNetworkLock(void);
 void _freeNetworkLock(void);
 
 /**
+ * Lobby connection (library/metasock.c): Wi-Fi socket, or USB with PSPCONNECT
+ */
+int _metaSend(const void *buf, int len);
+int _metaRecv(void *buf, int len);
+void _metaClose(void);
+#ifdef PSPCONNECT
+int _metaOpen(unsigned int timeout_us);
+#endif
+
+/**
  * Recursive Memory Freeing-Helper for Friend-Structures
  * @param node Current Node in List
  */

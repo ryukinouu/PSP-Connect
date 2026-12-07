@@ -68,11 +68,8 @@ int proNetAdhocctlTerm(void)
 
 		_freeGroupLock();
 
-		// Delete Socket
-		sceNetInetClose(_metasocket);
-		
-		// Delete Socket Reference
-		_metasocket = -1;
+		// Delete Socket and its Reference
+		_metaClose();
 		
 		// Stop UPNP Library
 		//int status = 0; sceKernelStopModule(_upnp_uid, 0, NULL, &status, NULL);
@@ -81,12 +78,14 @@ int proNetAdhocctlTerm(void)
 		// Unload UPNP Library
 		//sceKernelUnloadModule(_upnp_uid);
 		
+		#ifndef PSPCONNECT
 		// Close Hotspot Connection
 		apctl_disconnect_and_wait_till_disconnected();
 		
 		// Terminate Access Point Control
 		if (!_game_initialized_apctl)
 			sceNetApctlTerm();
+		#endif
 
 		// clear state
 		_in_gamemode = 0;

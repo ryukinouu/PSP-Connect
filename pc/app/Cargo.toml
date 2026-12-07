@@ -1,9 +1,23 @@
 [package]
-name = "pspconnect-usbtest"
-description = "PSP-Connect USB link test tool (Phase 0)"
+name = "pspconnect"
+description = "PSP-Connect: PSP ad hoc multiplayer over the internet, through the USB cable"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[lib]
+name = "pspconnect"
+path = "src/lib.rs"
+
+# The PSP-Connect app.
+[[bin]]
+name = "pspconnect"
+path = "src/bin/pspconnect.rs"
+
+# USB link test (Phases 0 and 1).
+[[bin]]
+name = "pspconnect-usbtest"
+path = "src/bin/pspconnect-usbtest.rs"
 
 [dependencies]
 pspconnect-link = { path = "../link" }
@@ -20,4 +34,5 @@ windows = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_JobObjects",
 ] }

@@ -1,4 +1,4 @@
-//! USB link frame protocol, version 1. Mirrors `psp/usblink/protocol.h`.
+//! USB link frame protocol, version 2. Mirrors `psp/usblink/protocol.h`.
 //!
 //! Both bulk directions carry a byte stream of frames:
 //! `type: u8 (never 0) | channel: u8 | length: u16 LE | payload[length]`.
@@ -6,7 +6,7 @@
 //! not be a multiple of 64 bytes, so the writer appends one padding byte when
 //! it would be (the receiver then always sees a short packet).
 
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 pub const MAGIC: u32 = 0x4E4F_4350; // "PCON" little endian
 pub const HEADER_LEN: usize = 4;
 pub const MAX_FRAME: usize = 8192;
@@ -15,7 +15,60 @@ pub const FRAME_HELLO: u8 = 0x01;
 pub const FRAME_ECHO: u8 = 0x02;
 pub const FRAME_CTRL_LOG: u8 = 0x03;
 pub const FRAME_STATS: u8 = 0x04;
+/// PC -> PSP: `u8 up`. 1 = the PC relays OPEN requests from now on.
+pub const FRAME_BRIDGE: u8 = 0x05;
 pub const FRAME_REPLY: u8 = 0x80;
+
+// Stream channels (v2), see docs/protocol.md.
+/// PSP -> PC: [`OpenRequest`]. The PC answers `OPEN | REPLY` with an i32 (0 or an `ERR_*`).
+pub const FRAME_OPEN: u8 = 0x10;
+/// Both ways: stream bytes.
+pub const FRAME_DATA: u8 = 0x11;
+/// PC -> PSP: i32 reason, the TCP connection ended. PSP -> PC: i32 reason, the program
+/// closed the channel; the PC answers `CLOSE | REPLY`, then the id is free.
+pub const FRAME_CLOSE: u8 = 0x12;
+/// PSP -> PC: u32 bytes the PSP program consumed.
+pub const FRAME_CREDIT: u8 = 0x13;
+
+pub const MAX_CHANNELS: u8 = 24;
+/// PC -> PSP bytes in flight per channel.
+pub const CH_WINDOW: u32 = 8192;
+pub const PROTO_TCP: u8 = 1;
+
+pub const ERR_INVAL: i32 = -22;
+pub const ERR_RESET: i32 = -104;
+pub const ERR_TIMEOUT: i32 = -110;
+pub const ERR_REFUSED: i32 = -111;
+pub const ERR_UNREACH: i32 = -113;
+
+/// OPEN payload: where the PSP program wants to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenRequest {
+    pub proto: u8,
+    pub port: u16,
+    /// IPv4 address bytes in the order the PSP program gave them (a.b.c.d).
+    pub ip: [u8; 4],
+}
+
+impl OpenRequest {
+    pub const WIRE_LEN: usize = 8;
+
+    pub fn parse(p: &[u8]) -> Option<Self> {
+        if p.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self { proto: p[0], port: u16::from_le_bytes([p[2], p[3]]), ip: [p[4], p[5], p[6], p[7]] })
+    }
+
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let port = self.port.to_le_bytes();
+        [self.proto, 0, port[0], port[1], self.ip[0], self.ip[1], self.ip[2], self.ip[3]]
+    }
+}
+
+pub fn i32_payload(p: &[u8]) -> Option<i32> {
+    Some(i32::from_le_bytes(p.get(0..4)?.try_into().ok()?))
+}
 
 /// USB packet granularity the padding rule protects against (covers 64 and 512).
 const PACKET_GRANULE: usize = 64;

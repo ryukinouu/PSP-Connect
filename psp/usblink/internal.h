@@ -16,9 +16,23 @@
 #define EV_RX_DONE  0x04
 #define EV_TX_DONE  0x08
 #define EV_STOP     0x10
+#define EV_KICK     0x20   /* a channel has something to send */
 
 extern SceUID g_ev;
 extern UsbLinkStatus g_st;     /* live status, owned by the kernel module */
+
+/* chan.c: stream channels */
+int  chan_init(void);
+void chan_fini(void);
+/* Link thread: a stream frame arrived from the PC. */
+void chan_on_frame(unsigned char type, unsigned char ch, const unsigned char *payload, int len);
+/* Link thread: append pending channel frames to buf; returns the new length. */
+int  chan_fill_tx(unsigned char *buf, int len, int cap);
+/* Link thread: the PC session ended (detach, stop, or a new HELLO). */
+void chan_reset_all(void);
+void chan_set_bridge(int up);
+/* Kicks the link thread. */
+void link_kick(void);
 
 /* driver.c */
 int  drv_register(void);

@@ -62,6 +62,11 @@ ifeq ($(LOCALHOST_AS_PEER), 1)
 FLAGS += LOCALHOST_AS_PEER=1
 endif
 
+# PSP-Connect: the lobby and the relay connections go over USB (usblink.prx)
+ifeq ($(PSPCONNECT), 1)
+FLAGS += PSPCONNECT=1
+endif
+
 all:
 	@mkdir $(DISTRIBUTE) || true
 	@mkdir $(DISTRIBUTE)/docs || true

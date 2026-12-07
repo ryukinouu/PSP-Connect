@@ -5,6 +5,7 @@ TARGET = pspnet_adhocctl
 
 LIBRARYOBJS = \
 library/functions.o \
+library/metasock.o \
 library/calls/init.o \
 library/calls/term.o \
 library/calls/getstate.o \
@@ -85,5 +86,15 @@ PRX_EXPORTS = exports.exp
 LDFLAGS = -nostartfiles
 LIBS = -nostdlib -lpspuser -lpspwlan -lpspnet_inet -lpspnet_resolver -lpspmodinfo -lpsputility -lpspnet_apctl
 
+ifeq ($(PSPCONNECT), 1)
+# PSP-Connect: the lobby connection goes over USB (usblink.prx)
+CFLAGS += -DPSPCONNECT=1 -I../../usblink
+OBJS += usblink.o
+EXTRA_CLEAN = usblink.S usblink_driver.S
+endif
+
 PSPSDK=$(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
+
+usblink.S: ../../usblink/exports.exp
+	psp-build-exports -s $<

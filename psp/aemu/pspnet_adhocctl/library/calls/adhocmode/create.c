@@ -68,7 +68,7 @@ int proNetAdhocctlCreate(const SceNetAdhocctlGroupName * group_name)
 				_acquireNetworkLock();
 				
 				// Send Packet
-				sceNetInetSend(_metasocket, &packet, sizeof(packet), INET_MSG_DONTWAIT);
+				_metaSend(&packet, sizeof(packet));
 				
 				// Free Network Lock
 				_freeNetworkLock();

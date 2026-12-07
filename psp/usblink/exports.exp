@@ -7,18 +7,32 @@ PSP_EXPORT_FUNC(module_stop)
 PSP_EXPORT_VAR(module_info)
 PSP_EXPORT_END
 
-# Callable from user mode (syscalls): used by the PSP-Connect EBOOTs.
+# Callable from user mode (syscalls): the PSP-Connect EBOOTs and aemu's user modules.
 PSP_EXPORT_START(usblink, 0, 0x4001)
 PSP_EXPORT_FUNC(usblinkStart)
 PSP_EXPORT_FUNC(usblinkStop)
 PSP_EXPORT_FUNC(usblinkGetStatus)
+PSP_EXPORT_FUNC(usblinkIsBridgeUp)
+PSP_EXPORT_FUNC(usblinkSockOpen)
+PSP_EXPORT_FUNC(usblinkSockSend)
+PSP_EXPORT_FUNC(usblinkSockRecv)
+PSP_EXPORT_FUNC(usblinkSockClose)
+PSP_EXPORT_FUNC(usblinkSockState)
+PSP_EXPORT_FUNC(usblinkSockWait)
 PSP_EXPORT_END
 
-# Callable from other kernel modules (the aemu plugin, later).
+# Callable from other kernel modules (the PSP-Connect plugin).
 PSP_EXPORT_START(usblink_driver, 0, 0x0001)
 PSP_EXPORT_FUNC(usblinkStart)
 PSP_EXPORT_FUNC(usblinkStop)
 PSP_EXPORT_FUNC(usblinkGetStatus)
+PSP_EXPORT_FUNC(usblinkIsBridgeUp)
+PSP_EXPORT_FUNC(usblinkSockOpen)
+PSP_EXPORT_FUNC(usblinkSockSend)
+PSP_EXPORT_FUNC(usblinkSockRecv)
+PSP_EXPORT_FUNC(usblinkSockClose)
+PSP_EXPORT_FUNC(usblinkSockState)
+PSP_EXPORT_FUNC(usblinkSockWait)
 PSP_EXPORT_END
 
 PSP_END_EXPORTS

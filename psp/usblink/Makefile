@@ -1,6 +1,6 @@
 # usblink.prx: PSP-Connect USB link (kernel module)
 TARGET = usblink
-OBJS = main.o driver.o exports.o
+OBJS = main.o driver.o chan.o exports.o
 
 BUILD_PRX = 1
 PRX_EXPORTS = exports.exp

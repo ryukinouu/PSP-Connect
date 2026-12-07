@@ -1,8 +1,12 @@
 /*
  * usblink.prx: PSP-Connect USB link kernel module.
  *
- * Phase 0/1 scope: USB device driver, link thread, frame parser,
- * HELLO / ECHO / STATS / CTRL_LOG requests from the PC.
+ * USB device driver (driver.c), link thread and frame parser (here), and
+ * stream channels for PSP programs (chan.c).
+ *
+ * The link thread keeps one receive request pending at all times and sends
+ * whenever there is something to send: replies to the PC's requests (staged
+ * in g_ctl) and channel frames (OPEN, DATA, CREDIT, CLOSE).
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -13,25 +17,35 @@
 
 #include "internal.h"
 
-PSP_MODULE_INFO("PSPConnectUSBLink", PSP_MODULE_KERNEL, 0, 1);
+PSP_MODULE_INFO("PSPConnectUSBLink", PSP_MODULE_KERNEL, 0, 2);
 
 #define RX_SIZE   8192
 #define TX_CAP    16384
+#define CTL_CAP   32768
+/* Stop receiving while this much is still waiting to be sent: replies to one
+   receive buffer always fit in the rest. */
+#define CTL_RX_LIMIT (CTL_CAP - 2 * RX_SIZE)
 #define PBUF_SIZE (USBLINK_FRAME_HDR + USBLINK_MAX_FRAME + RX_SIZE)
 
 SceUID g_ev = -1;
 UsbLinkStatus g_st;
 
 static SceUID g_thid = -1;
+static SceUID g_auto_thid = -1;
 static volatile int g_stop = 0;
+static volatile int g_auto_stop = 0;
 static int g_started = 0;
+static int g_bus_started = 0; /* we started the USB bus driver (it was not running) */
 static int g_registered = 0;
 
 static unsigned char g_rx[RX_SIZE] __attribute__((aligned(64)));
 static unsigned char g_tx[TX_CAP + 64] __attribute__((aligned(64)));
+static unsigned char g_ctl[CTL_CAP];
 static unsigned char g_pbuf[PBUF_SIZE];
-static int g_tx_len = 0;
+static int g_ctl_len = 0;
 static int g_plen = 0;
+static int g_rx_busy = 0;
+static int g_tx_busy = 0;
 
 static const char BUILD_ID[] = "usblink " __DATE__ " " __TIME__;
 
@@ -43,10 +57,10 @@ void note_error(const char *where, int code)
 }
 
 /*
- * Wait until one of `want` is set. Returns 0 on success, -1 if asked to stop,
- * -2 if the USB host detached.
+ * Wait until one of `want` is set. Returns 0 and the bits that were set (which
+ * are cleared), -1 if asked to stop, -2 if the USB host detached.
  */
-static int wait_bits(unsigned int want)
+static int wait_events(unsigned int want, unsigned int *got)
 {
 	while (!g_stop) {
 		SceUInt timeout = 200000;
@@ -61,59 +75,24 @@ static int wait_bits(unsigned int want)
 		if (bits & EV_DETACH) {
 			return -2;
 		}
-		if (bits & want) {
-			sceKernelClearEventFlag(g_ev, ~(bits & want));
+		bits &= want;
+		if (bits) {
+			sceKernelClearEventFlag(g_ev, ~bits);
+			*got = bits;
 			return 0;
 		}
 	}
 	return -1;
 }
 
-/* Send everything in g_tx. Returns < 0 if the session should end. */
-static int tx_flush(void)
-{
-	if (g_tx_len == 0) {
-		return 0;
-	}
-	/* Never send a multiple of 64 bytes: the PC must see a short packet. */
-	if ((g_tx_len % 64) == 0) {
-		g_tx[g_tx_len++] = 0x00;
-	}
-
-	int ret = drv_send_start(g_tx, g_tx_len);
-	if (ret < 0) {
-		note_error("ReqSend", ret);
-		g_tx_len = 0;
-		return ret;
-	}
-	ret = wait_bits(EV_TX_DONE);
-	if (ret < 0) {
-		drv_cancel_all();
-		g_tx_len = 0;
-		return ret;
-	}
-	int sent = 0;
-	int retcode = drv_send_result(&sent);
-	g_st.last_tx_retcode = retcode;
-	if (retcode == 0) {
-		g_st.tx_bytes += sent;
-	}
-	g_tx_len = 0;
-	return retcode == -3 ? -2 : 0;
-}
-
+/* Stage a reply for the PC. Returns -1 if there is no room (the reply is dropped). */
 static int tx_frame(unsigned char type, unsigned char chan, const void *payload, int len)
 {
-	if (len > USBLINK_MAX_FRAME) {
+	if (len > USBLINK_MAX_FRAME || g_ctl_len + USBLINK_FRAME_HDR + len > CTL_CAP) {
+		g_st.bad_frames++;
 		return -1;
 	}
-	if (g_tx_len + USBLINK_FRAME_HDR + len > TX_CAP) {
-		int ret = tx_flush();
-		if (ret < 0) {
-			return ret;
-		}
-	}
-	unsigned char *p = &g_tx[g_tx_len];
+	unsigned char *p = &g_ctl[g_ctl_len];
 	p[0] = type;
 	p[1] = chan;
 	p[2] = (unsigned char)(len & 0xFF);
@@ -121,17 +100,20 @@ static int tx_frame(unsigned char type, unsigned char chan, const void *payload,
 	if (len > 0) {
 		memcpy(p + USBLINK_FRAME_HDR, payload, len);
 	}
-	g_tx_len += USBLINK_FRAME_HDR + len;
+	g_ctl_len += USBLINK_FRAME_HDR + len;
 	g_st.tx_frames++;
 	return 0;
 }
 
-static int handle_frame(unsigned char type, unsigned char chan, const unsigned char *payload, int len)
+static void handle_frame(unsigned char type, unsigned char chan, const unsigned char *payload, int len)
 {
 	g_st.rx_frames++;
 
 	switch (type) {
 	case FRAME_HELLO: {
+		/* A new PC session: it knows none of our channels. */
+		chan_reset_all();
+		g_st.session++;
 		HelloReply r;
 		memset(&r, 0, sizeof(r));
 		r.magic = USBLINK_MAGIC;
@@ -142,11 +124,18 @@ static int handle_frame(unsigned char type, unsigned char chan, const unsigned c
 		r.bcd_device = (unsigned short)g_st.bcd_device;
 		strncpy(r.build, BUILD_ID, sizeof(r.build) - 1);
 		g_st.hello_done = 1;
-		return tx_frame(FRAME_HELLO | FRAME_REPLY, chan, &r, sizeof(r));
+		tx_frame(FRAME_HELLO | FRAME_REPLY, chan, &r, sizeof(r));
+		break;
 	}
 	case FRAME_ECHO:
 		g_st.echo_frames++;
-		return tx_frame(FRAME_ECHO | FRAME_REPLY, chan, payload, len);
+		tx_frame(FRAME_ECHO | FRAME_REPLY, chan, payload, len);
+		break;
+
+	case FRAME_BRIDGE:
+		chan_set_bridge(len >= 1 && payload[0] != 0);
+		tx_frame(FRAME_BRIDGE | FRAME_REPLY, chan, NULL, 0);
+		break;
 
 	case FRAME_STATS: {
 		StatsReply r;
@@ -161,7 +150,8 @@ static int handle_frame(unsigned char type, unsigned char chan, const unsigned c
 		r.last_rx_retcode = g_st.last_rx_retcode;
 		r.last_tx_retcode = g_st.last_tx_retcode;
 		r.last_error = g_st.last_error;
-		return tx_frame(FRAME_STATS | FRAME_REPLY, chan, &r, sizeof(r));
+		tx_frame(FRAME_STATS | FRAME_REPLY, chan, &r, sizeof(r));
+		break;
 	}
 	case FRAME_CTRL_LOG: {
 		unsigned char buf[8 + USBLINK_CTRL_LOG_SIZE * sizeof(CtrlLogEntryWire)];
@@ -183,22 +173,29 @@ static int handle_frame(unsigned char type, unsigned char chan, const unsigned c
 			w.result = e->result;
 			memcpy(buf + 8 + i * sizeof(w), &w, sizeof(w));
 		}
-		return tx_frame(FRAME_CTRL_LOG | FRAME_REPLY, chan, buf, 8 + count * sizeof(CtrlLogEntryWire));
+		tx_frame(FRAME_CTRL_LOG | FRAME_REPLY, chan, buf, 8 + count * sizeof(CtrlLogEntryWire));
+		break;
 	}
+	case FRAME_OPEN | FRAME_REPLY:
+	case FRAME_DATA:
+	case FRAME_CLOSE:
+	case FRAME_CLOSE | FRAME_REPLY:
+		chan_on_frame(type, chan, payload, len);
+		break;
 	default:
 		g_st.bad_frames++;
-		return 0;
+		break;
 	}
 }
 
 /* Append received bytes to the parse buffer and handle every complete frame. */
-static int rx_process(const unsigned char *data, int len)
+static void rx_process(const unsigned char *data, int len)
 {
 	if (g_plen + len > PBUF_SIZE) {
 		/* Cannot happen with a well-behaved peer; resynchronise. */
 		g_st.bad_frames++;
 		g_plen = 0;
-		return 0;
+		return;
 	}
 	memcpy(&g_pbuf[g_plen], data, len);
 	g_plen += len;
@@ -216,78 +213,199 @@ static int rx_process(const unsigned char *data, int len)
 		if (flen > USBLINK_MAX_FRAME) {
 			g_st.bad_frames++;
 			g_plen = 0;
-			return 0;
+			return;
 		}
 		if (g_plen - pos < USBLINK_FRAME_HDR + flen) {
 			break;
 		}
-		int ret = handle_frame(g_pbuf[pos], g_pbuf[pos + 1], &g_pbuf[pos + USBLINK_FRAME_HDR], flen);
+		handle_frame(g_pbuf[pos], g_pbuf[pos + 1], &g_pbuf[pos + USBLINK_FRAME_HDR], flen);
 		pos += USBLINK_FRAME_HDR + flen;
-		if (ret < 0) {
-			g_plen = 0;
-			return ret;
-		}
 	}
 	if (pos > 0) {
 		memmove(g_pbuf, &g_pbuf[pos], g_plen - pos);
 		g_plen -= pos;
 	}
+}
+
+/* Start a send if none is running and there is something to send. Returns < 0 on a USB error. */
+static int tx_pump(void)
+{
+	if (g_tx_busy) {
+		return 0;
+	}
+	int len = 0;
+	if (g_ctl_len > 0) {
+		/* The stream may be split anywhere: frames can span USB transfers. */
+		len = g_ctl_len < TX_CAP ? g_ctl_len : TX_CAP;
+		memcpy(g_tx, g_ctl, len);
+		memmove(g_ctl, g_ctl + len, g_ctl_len - len);
+		g_ctl_len -= len;
+	}
+	len = chan_fill_tx(g_tx, len, TX_CAP);
+	if (len == 0) {
+		return 0;
+	}
+	/* Never send a multiple of 64 bytes: the PC must see a short packet. */
+	if ((len % 64) == 0) {
+		g_tx[len++] = 0x00;
+	}
+	int ret = drv_send_start(g_tx, len);
+	if (ret < 0) {
+		note_error("ReqSend", ret);
+		return ret;
+	}
+	g_tx_busy = 1;
 	return 0;
+}
+
+/* Start a receive if none is running and replies have room. Returns < 0 on a USB error. */
+static int rx_pump(void)
+{
+	if (g_rx_busy || g_ctl_len > CTL_RX_LIMIT) {
+		return 0;
+	}
+	int ret = drv_recv_start(g_rx, RX_SIZE);
+	if (ret < 0) {
+		note_error("ReqRecv", ret);
+		return ret;
+	}
+	g_rx_busy = 1;
+	return 0;
+}
+
+/* Cancel outstanding requests and wait (bounded) for their callbacks before reusing them. */
+static void drain_requests(void)
+{
+	if (!g_rx_busy && !g_tx_busy) {
+		return;
+	}
+	drv_cancel_all();
+	for (int i = 0; i < 10 && (g_rx_busy || g_tx_busy); i++) {
+		SceUInt timeout = 50000;
+		u32 bits = 0;
+		if (sceKernelWaitEventFlag(g_ev, EV_RX_DONE | EV_TX_DONE, PSP_EVENT_WAITOR, &bits, &timeout) >= 0) {
+			sceKernelClearEventFlag(g_ev, ~(bits & (EV_RX_DONE | EV_TX_DONE)));
+			if (bits & EV_RX_DONE) {
+				g_rx_busy = 0;
+			}
+			if (bits & EV_TX_DONE) {
+				g_tx_busy = 0;
+			}
+		}
+	}
+	g_rx_busy = 0;
+	g_tx_busy = 0;
 }
 
 /* One connection with the PC, from attach until detach or stop. */
 static void run_session(void)
 {
 	g_plen = 0;
-	g_tx_len = 0;
+	g_ctl_len = 0;
+	g_rx_busy = 0;
+	g_tx_busy = 0;
 	g_st.hello_done = 0;
+	g_st.session++;
+	chan_reset_all();
 
+	int errors = 0;
 	while (!g_stop) {
-		int ret = drv_recv_start(g_rx, RX_SIZE);
-		if (ret < 0) {
-			note_error("ReqRecv", ret);
-			sceKernelDelayThread(50000);
-			if ((sceUsbGetState() & PSP_USB_CONNECTION_ESTABLISHED) == 0) {
-				return;
+		if (rx_pump() < 0 || tx_pump() < 0) {
+			/* A request could not be queued: the bus is probably going away. */
+			if (++errors > 20 || (sceUsbGetState() & PSP_USB_CONNECTION_ESTABLISHED) == 0) {
+				break;
 			}
+			sceKernelDelayThread(50000);
 			continue;
 		}
-		ret = wait_bits(EV_RX_DONE);
-		if (ret < 0) {
-			drv_cancel_all();
-			return;
+		errors = 0;
+
+		unsigned int bits = 0;
+		if (wait_events(EV_RX_DONE | EV_TX_DONE | EV_KICK, &bits) < 0) {
+			break;
 		}
-		int got = 0;
-		int retcode = drv_recv_result(&got);
-		g_st.last_rx_retcode = retcode;
-		if (retcode == -3) { /* cancelled: bus reset or detach */
-			return;
+		if (bits & EV_TX_DONE) {
+			g_tx_busy = 0;
+			int sent = 0;
+			int retcode = drv_send_result(&sent);
+			g_st.last_tx_retcode = retcode;
+			if (retcode == -3) { /* cancelled: bus reset or detach */
+				break;
+			}
+			if (retcode == 0) {
+				g_st.tx_bytes += sent;
+			}
 		}
-		if (retcode != 0 || got <= 0 || got > RX_SIZE) {
-			sceKernelDelayThread(1000);
-			continue;
-		}
-		g_st.rx_bytes += got;
-		/* The receive buffer was invalidated before the transfer. */
-		if (rx_process(g_rx, got) < 0 || tx_flush() < 0) {
-			return;
+		if (bits & EV_RX_DONE) {
+			g_rx_busy = 0;
+			int got = 0;
+			int retcode = drv_recv_result(&got);
+			g_st.last_rx_retcode = retcode;
+			if (retcode == -3) {
+				break;
+			}
+			if (retcode == 0 && got > 0 && got <= RX_SIZE) {
+				g_st.rx_bytes += got;
+				/* The receive buffer was invalidated before the transfer. */
+				rx_process(g_rx, got);
+			} else {
+				sceKernelDelayThread(1000);
+			}
 		}
 	}
+	drain_requests();
+	chan_reset_all();
+	g_st.hello_done = 0;
 }
 
 static int link_thread(SceSize args, void *argp)
 {
 	while (!g_stop) {
-		if (wait_bits(EV_ATTACH) < 0) {
+		unsigned int bits = 0;
+		if (wait_events(EV_ATTACH, &bits) < 0) {
 			sceKernelClearEventFlag(g_ev, ~EV_DETACH);
 			continue;
 		}
-		sceKernelClearEventFlag(g_ev, ~EV_DETACH);
+		sceKernelClearEventFlag(g_ev, ~(EV_DETACH | EV_KICK));
 		run_session();
 	}
 	return 0;
 }
 
+static void stop_thread(void)
+{
+	if (g_thid < 0) {
+		return;
+	}
+	g_stop = 1;
+	sceKernelSetEventFlag(g_ev, EV_STOP);
+	drv_cancel_all();
+	SceUInt timeout = 1000000;
+	if (sceKernelWaitThreadEnd(g_thid, &timeout) < 0) {
+		sceKernelTerminateThread(g_thid);
+	}
+	sceKernelDeleteThread(g_thid);
+	g_thid = -1;
+}
+
+static void stop_usb(void)
+{
+	if (g_started) {
+		sceUsbDeactivate(g_st.pid);
+		g_started = 0;
+		g_st.started = 0;
+	}
+	sceUsbStop(USBLINK_DRIVER_NAME, 0, 0);
+	if (g_bus_started) {
+		sceUsbStop(PSP_USBBUS_DRIVERNAME, 0, 0);
+		g_bus_started = 0;
+	}
+}
+
+/*
+ * Starts the link. Returns 0, or < 0 with nothing left running, so a caller may
+ * simply try again later (inside a game the USB bus may not be ready yet).
+ */
 static int link_start(int mode, unsigned int bcd_device)
 {
 	if (g_started) {
@@ -303,12 +421,16 @@ static int link_start(int mode, unsigned int bcd_device)
 		bcd_device = 0x0100;
 	}
 
+	unsigned int attempts = g_st.start_attempts;
+	int auto_start = g_st.auto_start;
 	memset(&g_st, 0, sizeof(g_st));
+	g_st.auto_start = auto_start;
 	g_st.size = sizeof(g_st);
 	g_st.version = USBLINK_PROTO_VERSION;
 	g_st.mode = mode;
 	g_st.pid = mode == USBLINK_MODE_WCID ? USBLINK_PID_WCID : USBLINK_PID_PLAIN;
 	g_st.bcd_device = bcd_device;
+	g_st.start_attempts = attempts + 1;
 
 	drv_configure(mode, bcd_device);
 	sceKernelClearEventFlag(g_ev, 0);
@@ -317,23 +439,31 @@ static int link_start(int mode, unsigned int bcd_device)
 	g_thid = sceKernelCreateThread("usblink_thread", link_thread, 0x11, 0x2000, 0, NULL);
 	if (g_thid < 0) {
 		note_error("CreateThread", g_thid);
-		return g_thid;
+		int err = g_thid;
+		g_thid = -1;
+		return err;
 	}
 	sceKernelStartThread(g_thid, 0, NULL);
 
 	int ret = sceUsbStart(PSP_USBBUS_DRIVERNAME, 0, 0);
-	if (ret < 0) {
-		/* Already started by someone else is fine; anything else is recorded. */
+	if (ret >= 0) {
+		g_bus_started = 1;
+	} else {
+		/* Already started by someone else (for example USB charging) is fine. */
 		note_error("UsbStart(bus)", ret);
 	}
 	ret = sceUsbStart(USBLINK_DRIVER_NAME, 0, 0);
 	if (ret < 0) {
 		note_error("UsbStart(drv)", ret);
+		stop_thread();
+		stop_usb();
 		return ret;
 	}
 	ret = sceUsbActivate(g_st.pid);
 	if (ret < 0) {
 		note_error("UsbActivate", ret);
+		stop_thread();
+		stop_usb();
 		return ret;
 	}
 	g_started = 1;
@@ -343,27 +473,55 @@ static int link_start(int mode, unsigned int bcd_device)
 
 static int link_stop(void)
 {
-	if (g_thid >= 0) {
-		g_stop = 1;
-		sceKernelSetEventFlag(g_ev, EV_STOP);
-		drv_cancel_all();
-	}
-	if (g_started) {
-		sceUsbDeactivate(g_st.pid);
-		sceUsbStop(USBLINK_DRIVER_NAME, 0, 0);
-		sceUsbStop(PSP_USBBUS_DRIVERNAME, 0, 0);
-		g_started = 0;
-		g_st.started = 0;
-	}
-	if (g_thid >= 0) {
-		SceUInt timeout = 1000000;
-		if (sceKernelWaitThreadEnd(g_thid, &timeout) < 0) {
-			sceKernelTerminateThread(g_thid);
+	stop_thread();
+	stop_usb();
+	chan_reset_all(); /* wakes programs waiting on channels */
+	return 0;
+}
+
+/*
+ * Started with the argument "auto" (by the PSP-Connect game plugin): keep
+ * trying to start the link in WCID mode until it works. Inside a game the
+ * USB bus may be busy or not ready yet while the game is still loading.
+ */
+static int auto_thread(SceSize args, void *argp)
+{
+	SceUInt delay = 250000;
+	while (!g_auto_stop) {
+		if (link_start(USBLINK_MODE_WCID, 0x0100) == 0) {
+			break;
 		}
-		sceKernelDeleteThread(g_thid);
-		g_thid = -1;
+		sceKernelDelayThread(delay);
+		if (delay < 4000000) {
+			delay *= 2;
+		}
 	}
 	return 0;
+}
+
+static void start_auto(void)
+{
+	g_auto_stop = 0;
+	g_auto_thid = sceKernelCreateThread("usblink_auto", auto_thread, 0x20, 0x1000, 0, NULL);
+	if (g_auto_thid < 0) {
+		note_error("CreateThread(auto)", g_auto_thid);
+		return;
+	}
+	sceKernelStartThread(g_auto_thid, 0, NULL);
+}
+
+static void stop_auto(void)
+{
+	if (g_auto_thid < 0) {
+		return;
+	}
+	g_auto_stop = 1;
+	SceUInt timeout = 5000000;
+	if (sceKernelWaitThreadEnd(g_auto_thid, &timeout) < 0) {
+		sceKernelTerminateThread(g_auto_thid);
+	}
+	sceKernelDeleteThread(g_auto_thid);
+	g_auto_thid = -1;
 }
 
 /* ---- syscall exports ---------------------------------------------------- */
@@ -410,22 +568,33 @@ int module_start(SceSize args, void *argp)
 		note_error("CreateEventFlag", g_ev);
 		return 0;
 	}
-	int ret = drv_register();
+	int ret = chan_init();
+	if (ret < 0) {
+		note_error("chan_init", ret);
+		return 0;
+	}
+	ret = drv_register();
 	if (ret < 0) {
 		note_error("UsbbdRegister", ret);
 		return 0;
 	}
 	g_registered = 1;
+	if (args >= 4 && argp != NULL && memcmp(argp, "auto", 4) == 0) {
+		g_st.auto_start = 1;
+		start_auto();
+	}
 	return 0;
 }
 
 int module_stop(SceSize args, void *argp)
 {
+	stop_auto();
 	link_stop();
 	if (g_registered) {
 		drv_unregister();
 		g_registered = 0;
 	}
+	chan_fini();
 	if (g_ev >= 0) {
 		sceKernelDeleteEventFlag(g_ev);
 		g_ev = -1;

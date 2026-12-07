@@ -66,12 +66,54 @@ typedef struct UsbLinkStatus {
 	int ctrl_sent_retcode; /* retcode of the last finished control response */
 	unsigned int ctrl_total;
 	UsbLinkCtrlEntry ctrl[USBLINK_CTRL_LOG_SIZE]; /* ring buffer, ctrl_total % SIZE is next slot */
+	/* v2: stream channels */
+	int bridge_up;         /* the PC app accepts OPEN requests */
+	int session;           /* +1 per USB attach and per HELLO */
+	int channels_open;     /* channels in use right now */
+	unsigned int opens;    /* OPEN requests sent */
+	unsigned int open_fails;
+	unsigned int ch_rx_bytes;   /* stream bytes from the PC */
+	unsigned int ch_tx_bytes;   /* stream bytes to the PC */
+	unsigned int ch_dropped;    /* stream bytes the PC sent beyond the window (protocol error) */
+	int auto_start;             /* started with "auto" by the game plugin */
+	unsigned int start_attempts;
 } UsbLinkStatus;
 
-/* Exported to user mode (syscalls). All return < 0 on error. */
+/* usblinkSockState bits */
+#define USBLINK_ST_READABLE    0x01  /* recv would return data (or 0 for end of stream) */
+#define USBLINK_ST_WRITABLE    0x02  /* send would accept at least one byte */
+#define USBLINK_ST_PEER_CLOSED 0x04  /* the server closed: recv returns 0 once drained */
+#define USBLINK_ST_ERROR       0x08  /* link reset or refused; see usblinkSockRecv's result */
+#define USBLINK_ST_CONNECTING  0x10
+#define USBLINK_ST_OPEN        0x20
+
+/* usblinkSockRecv flags */
+#define USBLINK_RECV_PEEK      0x01
+
+/*
+ * Exported to user mode (syscalls) and to kernel modules. All return < 0
+ * (USBLINK_ERR_*) on error. Buffers from user mode must be user memory.
+ */
 int usblinkStart(int mode, unsigned int bcd_device);
 int usblinkStop(void);
 int usblinkGetStatus(UsbLinkStatus *out);
+
+/* 1 once the PC app has said it relays connections (FRAME_BRIDGE). */
+int usblinkIsBridgeUp(void);
+/*
+ * Opens a TCP connection through the PC app. `ip` is in network byte order,
+ * `port` in host order. Blocks up to timeout_us (0 = 10 s). Returns a handle (> 0).
+ */
+int usblinkSockOpen(unsigned int ip, unsigned int port, unsigned int timeout_us);
+/* Non-blocking: bytes accepted (maybe fewer than len), or USBLINK_ERR_AGAIN. */
+int usblinkSockSend(int handle, const void *buf, int len);
+/* Non-blocking: bytes read, 0 at end of stream, or USBLINK_ERR_AGAIN. */
+int usblinkSockRecv(int handle, void *buf, int len, int flags);
+int usblinkSockClose(int handle);
+/* USBLINK_ST_* bits, or < 0 for a bad handle. */
+int usblinkSockState(int handle);
+/* Waits until any of `bits` (USBLINK_ST_*) is set or timeout_us passes. Returns the state bits. */
+int usblinkSockWait(int handle, int bits, unsigned int timeout_us);
 
 #ifdef __cplusplus
 }

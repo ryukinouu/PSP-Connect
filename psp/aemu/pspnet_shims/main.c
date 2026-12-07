@@ -133,6 +133,46 @@ void hijack_sceNetResolver(){
 	//HIJACK_FUNCTION(GET_JUMP_TARGET(*(uint32_t *)sceNetResolverCreate), sceNetResolverCreate_patched, sceNetResolverCreate_orig);
 }
 
+#ifdef PSPCONNECT
+#include <pspwlan.h>
+
+// PSP-Connect: the WLAN chip stays off (traffic goes over USB), so pspnet has no
+// network interface and sceNetGetLocalEtherAddr fails; games then refuse to play
+// (BlazBlue CS2: "failed to restore default network settings"), and aemu's relay
+// would register with a zero MAC. Answer with the WLAN driver's MAC instead, which
+// it reports with the chip off; it is the MAC the interface would have.
+static int sceNetGetLocalEtherAddr_patched(unsigned char *mac){
+	int result = sceWlanGetEtherAddr(mac);
+	#ifdef DEBUG
+	static int logged = 0;
+	if (!logged){
+		logged = 1;
+		printk("%s: 0x%x, %02x:%02x:%02x:%02x:%02x:%02x\n", __func__, result, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	}
+	#endif
+	return result < 0 ? result : 0;
+}
+#endif
+
+// func: sceNet_Library's sceNetGetLocalEtherAddr (atpro finds it). Does nothing
+// outside PSP-Connect builds.
+void hijack_sceNetGetLocalEtherAddr(void *func){
+#ifdef PSPCONNECT
+	#ifdef DEBUG
+	// what pspnet itself says (0x80410180 and no address on a PSP-3000 with the chip off)
+	unsigned char mac[6] = {0};
+	int (*orig)(unsigned char *) = func;
+	int before = orig(mac);
+	printk("%s: pspnet answered 0x%x, %02x:%02x:%02x:%02x:%02x:%02x\n", __func__, before, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	#endif
+	void *unused;
+	HIJACK_FUNCTION(func, sceNetGetLocalEtherAddr_patched, unused);
+	(void)unused;
+#else
+	(void)func;
+#endif
+}
+
 void init_littlec();
 void clean_littlec();
 

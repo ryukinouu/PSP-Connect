@@ -106,6 +106,74 @@ impl UsbLink {
     pub fn decoder_bad_frames(&self) -> u64 {
         self.decoder.bad_frames
     }
+
+    /// Separate halves, so one thread can read while another writes.
+    pub fn split(self) -> (UsbReader, UsbWriter) {
+        let reader = UsbReader {
+            ep_in: self.ep_in,
+            decoder: self.decoder,
+            ready: self.ready,
+            _iface: self._iface.clone(),
+            _device: self._device.clone(),
+        };
+        let writer = UsbWriter { ep_out: self.ep_out, _iface: self._iface, _device: self._device };
+        (reader, writer)
+    }
+}
+
+pub struct UsbReader {
+    ep_in: Endpoint<Bulk, In>,
+    decoder: Decoder,
+    ready: VecDeque<Frame>,
+    _iface: nusb::Interface,
+    _device: nusb::Device,
+}
+
+impl UsbReader {
+    /// Next frame from the PSP, or None on timeout.
+    pub fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(f) = self.ready.pop_front() {
+                return Ok(Some(f));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let Some(c) = self.ep_in.wait_next_complete(deadline - now) else {
+                return Ok(None);
+            };
+            if let Err(e) = c.status {
+                bail!("USB read failed: {e:?}");
+            }
+            let frames = self.decoder.push(&c.buffer[..]);
+            self.ready.extend(frames);
+            let mut buf = c.buffer;
+            buf.clear();
+            self.ep_in.submit(buf);
+        }
+    }
+}
+
+pub struct UsbWriter {
+    ep_out: Endpoint<Bulk, Out>,
+    _iface: nusb::Interface,
+    _device: nusb::Device,
+}
+
+impl UsbWriter {
+    /// Send already-encoded frames in one USB write (padding rule applied).
+    pub fn send_raw(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        frame::pad_for_usb(&mut bytes);
+        self.ep_out.submit(bytes.into());
+        let c = self
+            .ep_out
+            .wait_next_complete(Duration::from_secs(3))
+            .ok_or_else(|| anyhow!("USB write timed out (the PSP is not reading)"))?;
+        c.status.map_err(|e| anyhow!("USB write failed: {e:?}"))?;
+        Ok(())
+    }
 }
 
 pub fn find_psp(devices: &[DeviceInfo]) -> Option<&DeviceInfo> {

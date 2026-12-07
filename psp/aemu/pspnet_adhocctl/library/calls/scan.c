@@ -70,7 +70,7 @@ int proNetAdhocctlScan(void)
 			uint8_t opcode = OPCODE_SCAN;
 
 			// Send Scan Request Packet
-			sceNetInetSend(_metasocket, &opcode, 1, INET_MSG_DONTWAIT);
+			_metaSend(&opcode, 1);
 
 			if (need_delay()){
 				sceKernelDelayThread(250000);

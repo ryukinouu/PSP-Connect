@@ -43,5 +43,10 @@ USE_KERNEL_LIBS = 1
 
 LDFLAGS = -nostartfiles
 
+# PSP-Connect: online over USB instead of Wi-Fi
+ifeq ($(PSPCONNECT), 1)
+CFLAGS += -DPSPCONNECT=1
+endif
+
 PSPSDK=$(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak

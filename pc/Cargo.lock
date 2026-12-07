@@ -168,11 +168,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pspconnect-link"
-version = "0.1.0"
-
-[[package]]
-name = "pspconnect-usbtest"
+name = "pspconnect"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -180,6 +176,10 @@ dependencies = [
  "pspconnect-link",
  "windows",
 ]
+
+[[package]]
+name = "pspconnect-link"
+version = "0.1.0"
 
 [[package]]
 name = "quote"

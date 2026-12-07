@@ -83,5 +83,10 @@ USE_PSPSDK_LIBC = 1
 LDFLAGS = -nostartfiles
 LIBS = -nostdlib -lpspuser -lpspnet_inet -lpspnet_resolver -lpspmodinfo -lpsputility -lpspnet_adhocctl -lpspnet_adhocmatching
 
+# PSP-Connect: online over USB instead of Wi-Fi
+ifeq ($(PSPCONNECT), 1)
+CFLAGS += -DPSPCONNECT=1
+endif
+
 PSPSDK=$(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak

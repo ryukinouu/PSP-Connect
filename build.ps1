@@ -1,9 +1,14 @@
 # PSP-Connect build script (Windows). Everything compiles inside Docker; only Docker Desktop is needed.
 #
 #   .\build.ps1            build PSP and PC parts, run tests, collect results in .\out
+#                          (out\PC: the PC programs and the game server; out\memstick: PSP-Connect's
+#                          PSP files, built into pspconnect.exe; out\PSP: the USB test app)
 #   .\build.ps1 psp        PSP parts only
 #   .\build.ps1 pc         PC parts only (runs Rust unit tests too)
-param([ValidateSet('all', 'psp', 'pc')][string]$What = 'all')
+#   -PspLog debug|trace    PSP files that log to ms0:/atpro.log (debug: lobby and errors; trace: every
+#                          ad hoc call, slows games a lot). Default release: no logging.
+param([ValidateSet('all', 'psp', 'pc')][string]$What = 'all',
+      [ValidateSet('release', 'debug', 'trace')][string]$PspLog = 'release')
 
 $ErrorActionPreference = 'Continue'
 $Root = $PSScriptRoot
@@ -36,7 +41,7 @@ function Ensure-Image([string]$Tag, [string]$Dockerfile, [string]$Context) {
 
 function Build-Psp {
     Ensure-Image 'pspconnect-psp' "$Root\psp\aemu\Dockerfile" "$Root\psp\aemu"
-    Invoke-Native "docker run --rm -v `"${Root}:/src`" --entrypoint bash pspconnect-psp -l /src/tools/build-psp.sh"
+    Invoke-Native "docker run --rm -v `"${Root}:/src`" -e AEMU_LOG=$PspLog --entrypoint bash pspconnect-psp -l /src/tools/build-psp.sh"
 
     $game = Join-Path $Out 'PSP\GAME\PSPConnectUSBTest'
     New-Item -ItemType Directory -Force $game | Out-Null
@@ -51,6 +56,8 @@ function Build-Pc {
     Invoke-Native "$common pspconnect-rust cargo test --workspace"
     Write-Host '== Windows build'
     Invoke-Native "$common -e RUSTFLAGS=-Ctarget-feature=+crt-static pspconnect-rust bash -c `"cargo build --release --target x86_64-pc-windows-gnu --workspace && mkdir -p /work/out/PC && cp target/x86_64-pc-windows-gnu/release/*.exe /work/out/PC/`""
+    Write-Host '== Game server (aemu_postoffice) for Windows'
+    Invoke-Native "$common pspconnect-rust bash /work/pc/server/build-windows.sh /work/out/PC/server"
 }
 
 Ensure-Docker

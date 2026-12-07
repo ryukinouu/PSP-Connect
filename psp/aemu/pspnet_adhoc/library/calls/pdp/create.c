@@ -26,6 +26,11 @@ void reset_server_ip_cache(){
 const char DEFAULT_SERVER[] = "socom.cc";
 
 uint32_t resolve_server_ip(){
+	#ifdef PSPCONNECT
+	// Connections go over USB; the PC app picks the server. 0.0.0.0 asks for that server.
+	return 0;
+	#endif
+
 	sceKernelWaitSema(_server_resolve_mutex, 1, 0);
 
 	if (server_ip != 0){

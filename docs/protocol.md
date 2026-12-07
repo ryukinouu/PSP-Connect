@@ -1,4 +1,4 @@
-# PSP-Connect USB link protocol (version 1)
+# PSP-Connect USB link protocol (version 2)
 
 Between the PSP (`psp/usblink`, kernel module `usblink.prx`) and the PC app (`pc/link`).
 
@@ -22,7 +22,7 @@ Each direction is a byte stream of frames:
 
 ```
 u8  type      never 0
-u8  channel   request/reply matching; later: one channel per relayed connection
+u8  channel   request/reply matching (requests); stream channel id 1..24 (stream frames)
 u16 length    little endian, payload length, ≤ 8192
 u8  payload[length]
 ```
@@ -42,5 +42,37 @@ Requests go PC → PSP. The PSP answers with `type | 0x80` on the same channel.
 | `0x02` | ECHO | any | same bytes |
 | `0x03` | CTRL_LOG | — | `u32 total`, `u32 count`, `count` × 20-byte entries (`bmRequestType, bRequest, wValue, wIndex, wLength, i32 arg1, i32 arg2, i32 result`) |
 | `0x04` | STATS | — | 11 × `u32`: rx/tx bytes, rx/tx frames, echoes, bad frames, attach, detach, last rx/tx retcode, last error |
+| `0x05` | BRIDGE | `u8 up` (1 = the PC relays OPEN requests from now on) | empty |
 
-Phase 1 adds stream channels (open / data / close / flow control) that carry aemu's TCP connections.
+HELLO also resets every stream channel: a new PC session knows none of them.
+
+## Stream channels (v2)
+
+TCP connections that PSP programs (aemu's modules, the test app) open through the PC app. The PSP picks
+the channel id (1–24); the PC makes the real TCP connection and relays the bytes.
+
+| Type | Direction | Payload | Meaning |
+|---|---|---|---|
+| `0x10` OPEN | PSP → PC | `u8 proto (1 = TCP)`, `u8 0`, `u16 port`, `u8 ip[4]` | connect to ip:port (the PC decides where that really goes). `0.0.0.0` = the PC app's game server: PSP-Connect's aemu opens the lobby (27312) and relay (27313) that way; the app refuses other addresses |
+| `0x90` OPEN reply | PC → PSP | `i32 result` | 0 = connected; < 0 = error, and the id is free again on both sides |
+| `0x11` DATA | both | bytes | stream data |
+| `0x13` CREDIT | PSP → PC | `u32 bytes` | the PSP program consumed this much; refills the PC's window |
+| `0x12` CLOSE | PC → PSP | `i32 reason` | the TCP connection ended (0 = the server closed it); no more DATA follows |
+| `0x12` CLOSE | PSP → PC | `i32 reason` | the PSP program closed the channel; the PC drops the connection |
+| `0x92` CLOSE reply | PC → PSP | — | always sent for the PSP's CLOSE, known channel or not; after it the id may be reused |
+
+- **Flow control, PC → PSP:** at most `8192` bytes per channel unconfirmed. The PSP sends CREDIT when its
+  program has consumed 2048 bytes, or everything it had.
+- **PSP → PC** has no window: the PC app always keeps reading.
+- After the PSP's CLOSE, the PSP ignores anything still arriving on that channel until the CLOSE reply;
+  the PC sends nothing on it after the reply.
+- An OPEN that times out on the PSP is closed with CLOSE (the PC may still have been connecting).
+
+Error codes (i32): `-104` link reset, `-110` timeout, `-111` refused, `-113` unreachable (the PC will not or
+cannot connect there), `-22` invalid request.
+
+### PSP API (usblink.prx exports, user and kernel)
+
+`usblinkSockOpen(ip, port, timeout_us)` (blocks; waits for the PC app within the timeout), and the
+non-blocking `usblinkSockSend`, `usblinkSockRecv` (flag `USBLINK_RECV_PEEK`), `usblinkSockClose`,
+`usblinkSockState`, plus `usblinkSockWait(handle, bits, timeout_us)`. See `psp/usblink/usblink.h`.

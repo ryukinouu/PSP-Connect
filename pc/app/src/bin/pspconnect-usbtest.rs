@@ -1,22 +1,19 @@
-//! pspconnect-usbtest: Phase 0 USB link test for PSP-Connect.
+//! pspconnect-usbtest: USB link test for PSP-Connect (Phases 0 and 1).
 //!
 //! 1. Finds the PSP running "PSP-Connect USB Test".
 //! 2. If Windows has no driver for it, asks to install Windows' built-in WinUSB driver.
 //! 3. Runs a handshake, latency, size and throughput tests over the link.
 //! 4. Prints what the PSP's USB driver saw and writes usbtest-report.txt.
 
-mod driver;
-mod setup;
-mod usb;
-
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use nusb::MaybeFuture;
-use pspconnect_link::frame::{self, HelloReply, StatsReply};
-
-use usb::{UsbLink, PID_PLAIN, PID_WCID, PSP_VID};
+use pspconnect::console::{ask_yes_no, wait_for_enter};
+use pspconnect::psp::{self, list_devices, mode_name, Seen, DRIVER_GRACE};
+use pspconnect::usb::{self, UsbLink, PID_PLAIN, PID_WCID, PSP_VID};
+use pspconnect::{driver, setup, streamtest};
+use pspconnect_link::frame::{self, StatsReply};
 
 /// Everything printed also goes into the report file.
 struct Report {
@@ -44,55 +41,6 @@ impl Report {
 macro_rules! out {
     ($r:expr, $($arg:tt)*) => { $r.line(format!($($arg)*)) };
 }
-
-fn ask_yes_no(question: &str) -> bool {
-    print!("{question} [Y/n] ");
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    if std::io::stdin().lock().read_line(&mut answer).is_err() {
-        return false;
-    }
-    let a = answer.trim().to_ascii_lowercase();
-    a.is_empty() || a == "y" || a == "yes"
-}
-
-fn wait_for_enter() {
-    print!("\nPress Enter to close.");
-    let _ = std::io::stdout().flush();
-    let mut s = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut s);
-}
-
-fn list_devices() -> Vec<nusb::DeviceInfo> {
-    nusb::list_devices().wait().map(|it| it.collect()).unwrap_or_default()
-}
-
-/// Elevated helper mode: `--install-driver <pid hex> <result file>`.
-fn helper_main(args: &[String]) -> i32 {
-    let pid = args.get(2).and_then(|s| u16::from_str_radix(s, 16).ok()).unwrap_or(PID_PLAIN);
-    let result_path = args.get(3).cloned();
-    let (code, msg) = match driver::install_winusb(PSP_VID, pid) {
-        Ok(desc) => (0, format!("OK: {desc}")),
-        Err(e) => (1, format!("FAILED: {e:#}")),
-    };
-    println!("{msg}");
-    if let Some(p) = result_path {
-        let _ = std::fs::write(p, &msg);
-    }
-    code
-}
-
-/// How the PSP-Connect USB device was found.
-enum Seen {
-    /// Listed by nusb, so a driver is loaded (maybe not WinUSB).
-    Listed(nusb::DeviceInfo),
-    /// Connected, but no driver has started for it, so nusb cannot see it.
-    NoDriver(driver::Connected),
-}
-
-/// How long a connected device may stay without a driver before we offer to install one.
-/// Windows needs a few seconds to load WinUSB by itself in the auto-driver mode.
-const DRIVER_GRACE: Duration = Duration::from_secs(10);
 
 fn wait_for_psp(r: &mut Report, setup_done: &mut bool) -> Option<Seen> {
     let mut start = Instant::now();
@@ -197,11 +145,6 @@ fn setup_phase(r: &mut Report, ask: bool) -> bool {
     true
 }
 
-fn mode_name(pid: u16) -> &'static str {
-    if pid == PID_WCID { "auto-driver experiment" } else { "normal" }
-}
-
-/// Returns the device once WinUSB is loaded for it, installing WinUSB if needed (and allowed).
 fn ensure_driver(r: &mut Report, seen: Seen) -> Result<nusb::DeviceInfo> {
     let (pid, current) = match seen {
         Seen::Listed(info) => {
@@ -227,56 +170,10 @@ fn ensure_driver(r: &mut Report, seen: Seen) -> Result<nusb::DeviceInfo> {
             (c.pid, current)
         }
     };
-    install_driver(r, pid, &current)
-}
-
-fn install_driver(r: &mut Report, pid: u16, current: &str) -> Result<nusb::DeviceInfo> {
     if pid == PID_WCID {
         out!(r, "AUTO-DRIVER EXPERIMENT: Windows did NOT load WinUSB by itself (driver: {current}).");
     }
-    out!(r, "WinUSB is not set up for the PSP yet (current driver: {current}).");
-    println!();
-    println!("PSP-Connect can set this up for you using WinUSB, the USB driver built into Windows.");
-    println!("Nothing is downloaded. Windows will ask for administrator permission once.");
-    if !ask_yes_no("Install the PSP USB driver now?") {
-        bail!("driver not installed (you chose not to)");
-    }
-
-    let result = if driver::is_admin() {
-        driver::install_winusb(PSP_VID, pid).map(|d| format!("OK: {d}"))
-    } else {
-        let result_file = std::env::temp_dir().join(format!("pspconnect-driver-{}.txt", std::process::id()));
-        let args = format!("--install-driver {:04x} \"{}\"", pid, result_file.display());
-        let code = driver::run_elevated(&args)?;
-        let msg = std::fs::read_to_string(&result_file).unwrap_or_else(|_| format!("helper exit code {code}"));
-        let _ = std::fs::remove_file(&result_file);
-        if code == 0 {
-            Ok(msg)
-        } else {
-            Err(anyhow::anyhow!(msg))
-        }
-    };
-    match result {
-        Ok(msg) => out!(r, "Driver install: {msg}"),
-        Err(e) => {
-            out!(r, "Driver install failed: {e:#}");
-            out!(r, "Manual fallback: Device Manager > the PSP device > Update driver > Browse my computer >");
-            out!(r, "  Let me pick > Universal Serial Bus devices > WinUsb Device.");
-            bail!("no USB driver");
-        }
-    }
-
-    // The device restarts with the new driver.
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(250));
-        let devices = list_devices();
-        if let Some(d) = usb::find_psp(&devices) {
-            if usb::has_winusb(d) {
-                return Ok(d.clone());
-            }
-        }
-    }
-    bail!("the driver was installed but the PSP did not come back with it; unplug and replug the cable, then run this again")
+    psp::install_driver(&mut |line| r.line(line), pid, &current)
 }
 
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
@@ -349,14 +246,7 @@ fn run(r: &mut Report) -> Result<()> {
     out!(r, "USB link open. Max packet size {} bytes ({}).", link.max_packet_size(),
          if link.max_packet_size() >= 512 { "high speed" } else { "full speed" });
 
-    let mut hello_req = Vec::new();
-    hello_req.extend_from_slice(&frame::MAGIC.to_le_bytes());
-    hello_req.extend_from_slice(&frame::PROTO_VERSION.to_le_bytes());
-    let hello = link.request(frame::FRAME_HELLO, 0, &hello_req, Duration::from_secs(3))?;
-    let Some(h) = HelloReply::parse(&hello.payload) else { bail!("malformed HELLO reply") };
-    if h.magic != frame::MAGIC {
-        bail!("HELLO reply has the wrong magic ({:08X})", h.magic);
-    }
+    let h = psp::hello(&mut link)?;
     out!(r, "Handshake OK: PSP protocol v{}, speed {}, max frame {} B, build \"{}\"",
          h.proto_version, match h.speed { 1 => "full", 2 => "high", _ => "?" }, h.max_frame, h.build);
 
@@ -391,13 +281,26 @@ fn run(r: &mut Report) -> Result<()> {
                  e.request_type, e.request, e.value, e.index, e.length, e.arg1 as u32, e.arg2 as u32, e.result, e.meaning());
         }
     }
+
+    out!(r, "");
+    out!(r, "Stream channels (PSP program -> USB -> PC -> TCP -> back), run by the PSP test app:");
+    let res = streamtest::run(link, Duration::from_secs(120))?;
+    for line in &res.lines {
+        out!(r, "  {line}");
+    }
+    let s = &res.stats;
+    out!(r, "  PC side: {} opens ({} failed), {} B to the PSP, {} B from the PSP, protocol errors {}",
+         s.opens, s.open_failures, s.bytes_to_psp, s.bytes_from_psp, s.protocol_errors);
+    if !res.passed {
+        bail!("stream channel tests failed");
+    }
     Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--install-driver") {
-        std::process::exit(helper_main(&args));
+        std::process::exit(psp::helper_main(&args));
     }
     if args.get(1).map(String::as_str) == Some("--check-psp") {
         let mut r = Report { text: String::new() };

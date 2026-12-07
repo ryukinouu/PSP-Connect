@@ -41,5 +41,11 @@ PRX_EXPORTS = exports.exp
 LDFLAGS = -nostartfiles
 LIBS = -nostdlib -lpspuser -lpspsdk -lpspmodinfo -lpspnet_resolver
 
+# PSP-Connect (no WLAN): sceNetGetLocalEtherAddr answered from the WLAN driver
+ifeq ($(PSPCONNECT), 1)
+CFLAGS += -DPSPCONNECT=1
+LIBS += -lpspwlan
+endif
+
 PSPSDK=$(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak

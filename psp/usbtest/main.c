@@ -2,7 +2,8 @@
  * PSP-Connect USB Test (EBOOT).
  *
  * Loads usblink.prx, starts the USB link and shows what happens, so the
- * PC tool (pspconnect-usbtest.exe) can measure the link. Also writes a log to
+ * PC tool (pspconnect-usbtest.exe) can measure the link. Once the PC tool
+ * relays connections, runs the stream channel tests. Also writes a log to
  * usbtest_log.txt next to the EBOOT.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -12,7 +13,9 @@
 #include <pspdisplay.h>
 #include <pspctrl.h>
 #include <pspusb.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <kubridge.h>
@@ -27,6 +30,12 @@ PSP_HEAP_SIZE_KB(1024);
 static volatile int g_quit = 0;
 static char g_dir[256];
 static char g_log_path[300];
+
+/* Stream test results (see run_stream_tests) */
+static volatile int g_test_state = 0; /* 0 idle, 1 running, 2 done */
+static volatile int g_test_failed = 0;
+static char g_results[1800];
+static int g_results_len = 0;
 
 static int exit_callback(int arg1, int arg2, void *common)
 {
@@ -116,14 +125,346 @@ static void write_log(const UsbLinkStatus *st, SceUID mod, int start_ret)
 	    st->last_error, st->last_error_where);
 	LOG("ctrl_total=%u ctrl_sent_done=%d ctrl_sent_retcode=%d\r\n", st->ctrl_total, st->ctrl_sent_done,
 	    st->ctrl_sent_retcode);
+	LOG("bridge=%d session=%d channels_open=%d opens=%u open_fails=%u ch_rx=%u ch_tx=%u ch_dropped=%u\r\n",
+	    st->bridge_up, st->session, st->channels_open, st->opens, st->open_fails, st->ch_rx_bytes,
+	    st->ch_tx_bytes, st->ch_dropped);
 	unsigned int count = st->ctrl_total < USBLINK_CTRL_LOG_SIZE ? st->ctrl_total : USBLINK_CTRL_LOG_SIZE;
 	for (unsigned int i = 0; i < count; i++) {
 		const UsbLinkCtrlEntry *e = &st->ctrl[(st->ctrl_total - count + i) % USBLINK_CTRL_LOG_SIZE];
 		LOG("ctrl %02X %02X %04X %04X %04X a1=%08X a2=%08X res=%d %s\r\n", e->bmRequestType, e->bRequest,
 		    e->wValue, e->wIndex, e->wLength, e->arg1, e->arg2, e->result, ctrl_meaning(e));
 	}
+	if (g_test_state == 2) {
+		LOG("--- stream tests\r\n");
+		sceIoWrite(fd, g_results, g_results_len);
+	}
 #undef LOG
 	sceIoClose(fd);
+}
+
+/* ---- stream channel tests (Phase 1) -------------------------------------------
+ * The PC tool runs a small TCP server on 127.0.0.1:TEST_PORT and relays our
+ * channels to it. First byte on a connection picks the service:
+ *   'E' echo everything back
+ *   'C' read u32 n, send n pattern bytes, then close
+ *   'R' text report from us; the PC tool prints it
+ */
+#define TEST_PORT     27399
+#define TEST_IP       0x0100007Fu /* 127.0.0.1, network byte order */
+#define CHUNK         4096
+
+static void result(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(g_results + g_results_len, sizeof(g_results) - g_results_len, fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		g_results_len += n;
+		if (g_results_len >= (int)sizeof(g_results)) {
+			g_results_len = sizeof(g_results) - 1;
+		}
+	}
+}
+
+static SceUInt64 now_us(void)
+{
+	return sceKernelGetSystemTimeWide();
+}
+
+static unsigned char pattern(int stream, unsigned int pos)
+{
+	return (unsigned char)(pos * 7 + (pos >> 9) + stream * 31 + 1);
+}
+
+static int send_all(int h, const void *buf, int len, unsigned int timeout_us)
+{
+	const unsigned char *p = buf;
+	int done = 0;
+	SceUInt64 deadline = now_us() + timeout_us;
+	while (done < len) {
+		int r = usblinkSockSend(h, p + done, len - done);
+		if (r > 0) {
+			done += r;
+			continue;
+		}
+		if (r != USBLINK_ERR_AGAIN) {
+			return r;
+		}
+		if (now_us() > deadline) {
+			return USBLINK_ERR_TIMEOUT;
+		}
+		usblinkSockWait(h, USBLINK_ST_WRITABLE | USBLINK_ST_ERROR, 100000);
+	}
+	return done;
+}
+
+/* Reads exactly len bytes unless the stream ends first. Returns bytes read or < 0. */
+static int recv_all(int h, void *buf, int len, unsigned int timeout_us)
+{
+	unsigned char *p = buf;
+	int done = 0;
+	SceUInt64 deadline = now_us() + timeout_us;
+	while (done < len) {
+		int r = usblinkSockRecv(h, p + done, len - done, 0);
+		if (r > 0) {
+			done += r;
+			continue;
+		}
+		if (r == 0) {
+			break;
+		}
+		if (r != USBLINK_ERR_AGAIN) {
+			return r;
+		}
+		if (now_us() > deadline) {
+			return USBLINK_ERR_TIMEOUT;
+		}
+		usblinkSockWait(h, USBLINK_ST_READABLE | USBLINK_ST_ERROR, 100000);
+	}
+	return done;
+}
+
+static int open_service(char service)
+{
+	int h = usblinkSockOpen(TEST_IP, TEST_PORT, 5000000);
+	if (h < 0) {
+		return h;
+	}
+	int r = send_all(h, &service, 1, 2000000);
+	if (r < 0) {
+		usblinkSockClose(h);
+		return r;
+	}
+	return h;
+}
+
+#define CHECK(cond, ...) do { if (!(cond)) { result(__VA_ARGS__); g_test_failed = 1; goto out; } } while (0)
+
+/* n channels echo `bytes` each, sending and receiving interleaved. Returns microseconds or < 0. */
+static int echo_streams(int n, int bytes, const char *name)
+{
+	int h[8];
+	unsigned int sent[8], got[8];
+	unsigned char buf[CHUNK];
+	int opened = 0;
+	int ret = -1;
+	for (; opened < n; opened++) {
+		h[opened] = open_service('E');
+		CHECK(h[opened] > 0, "%s: open %d failed 0x%08X\n", name, opened, h[opened]);
+		sent[opened] = got[opened] = 0;
+	}
+	SceUInt64 start = now_us();
+	SceUInt64 deadline = start + 30000000;
+	int busy = 1;
+	while (busy) {
+		busy = 0;
+		int idle = 1;
+		for (int i = 0; i < n; i++) {
+			if (sent[i] < (unsigned int)bytes) {
+				busy = 1;
+				int len = bytes - sent[i] < CHUNK ? bytes - sent[i] : CHUNK;
+				for (int k = 0; k < len; k++) {
+					buf[k] = pattern(i, sent[i] + k);
+				}
+				int r = usblinkSockSend(h[i], buf, len);
+				CHECK(r > 0 || r == USBLINK_ERR_AGAIN, "%s: send on %d failed 0x%08X\n", name, i, r);
+				if (r > 0) {
+					sent[i] += r;
+					idle = 0;
+				}
+			}
+			if (got[i] < (unsigned int)bytes) {
+				busy = 1;
+				int r = usblinkSockRecv(h[i], buf, sizeof(buf), 0);
+				CHECK(r > 0 || r == USBLINK_ERR_AGAIN, "%s: recv on %d failed 0x%08X at %u\n", name, i, r, got[i]);
+				if (r > 0) {
+					for (int k = 0; k < r; k++) {
+						CHECK(buf[k] == pattern(i, got[i] + k), "%s: wrong byte on %d at %u\n", name, i,
+						      got[i] + k);
+					}
+					got[i] += r;
+					idle = 0;
+				}
+			}
+		}
+		CHECK(now_us() < deadline, "%s: timed out (sent %u, got %u)\n", name, sent[0], got[0]);
+		if (busy && idle) {
+			usblinkSockWait(h[0], USBLINK_ST_READABLE | USBLINK_ST_ERROR, 2000);
+		}
+	}
+	ret = (int)(now_us() - start);
+out:
+	for (int i = 0; i < opened; i++) {
+		usblinkSockClose(h[i]);
+	}
+	return ret;
+}
+
+static int cmp_int(const void *a, const void *b)
+{
+	return *(const int *)a - *(const int *)b;
+}
+
+static void run_stream_tests(void)
+{
+	g_results_len = 0;
+	g_results[0] = '\0';
+	g_test_failed = 0;
+	int h = -1;
+	int many[USBLINK_MAX_CHANNELS];
+	int many_open = 0;
+	unsigned char buf[CHUNK];
+
+	/* 1. four channels at once, 64 KB each way, checked byte by byte */
+	int us = echo_streams(4, 64 * 1024, "4x64K");
+	CHECK(us > 0, "4 channels: FAIL\n");
+	result("4 channels x 64 KB echo: OK, %d ms\n", us / 1000);
+
+	/* 2. one channel, 1 MB each way */
+	us = echo_streams(1, 1024 * 1024, "1M");
+	CHECK(us > 0, "throughput: FAIL\n");
+	result("1 MB echo: OK, %d.%02d MB/s each way\n", (int)(1048576LL * 1000000 / us / 1000000),
+	       (int)((1048576LL * 1000000 / us / 10000) % 100));
+
+	/* 3. latency: 32-byte round trips through the PC's TCP stack */
+	{
+		static int t[200];
+		h = open_service('E');
+		CHECK(h > 0, "latency: open failed 0x%08X\n", h);
+		for (int i = 0; i < 200; i++) {
+			for (int k = 0; k < 32; k++) {
+				buf[k] = pattern(i, k);
+			}
+			SceUInt64 t0 = now_us();
+			int r = send_all(h, buf, 32, 2000000);
+			CHECK(r == 32, "latency: send failed 0x%08X\n", r);
+			r = recv_all(h, buf + 64, 32, 2000000);
+			CHECK(r == 32 && memcmp(buf, buf + 64, 32) == 0, "latency: bad echo 0x%08X\n", r);
+			t[i] = (int)(now_us() - t0);
+		}
+		qsort(t, 200, sizeof(int), cmp_int);
+		result("Round trip PSP->PC TCP->PSP: median %d us, p99 %d us, max %d us\n", t[100], t[197], t[199]);
+		usblinkSockClose(h);
+		h = -1;
+	}
+
+	/* 4. connecting to a closed port must fail cleanly */
+	{
+		int r = usblinkSockOpen(TEST_IP, 1, 5000000);
+		CHECK(r < 0, "refused: open to port 1 unexpectedly worked\n");
+		if (r > 0) {
+			usblinkSockClose(r);
+		}
+		CHECK(r != USBLINK_ERR_TIMEOUT, "refused: timed out instead of failing\n");
+		result("Closed port: OK (error %d)\n", r);
+	}
+
+	/* 5. the server sends 10000 bytes and closes: all bytes, then end of stream */
+	{
+		h = open_service('C');
+		CHECK(h > 0, "server close: open failed 0x%08X\n", h);
+		unsigned int n = 10000;
+		CHECK(send_all(h, &n, 4, 2000000) == 4, "server close: send failed\n");
+		unsigned int total = 0;
+		SceUInt64 deadline = now_us() + 5000000;
+		for (;;) {
+			int r = usblinkSockRecv(h, buf, sizeof(buf), 0);
+			if (r > 0) {
+				for (int k = 0; k < r; k++) {
+					CHECK(buf[k] == pattern(0, total + k), "server close: wrong byte at %u\n", total + k);
+				}
+				total += r;
+				continue;
+			}
+			if (r == 0) {
+				break;
+			}
+			CHECK(r == USBLINK_ERR_AGAIN, "server close: recv error 0x%08X\n", r);
+			CHECK(now_us() < deadline, "server close: timed out at %u bytes\n", total);
+			usblinkSockWait(h, USBLINK_ST_READABLE | USBLINK_ST_ERROR, 100000);
+		}
+		CHECK(total == n, "server close: got %u of %u bytes\n", total, n);
+		CHECK(usblinkSockState(h) & USBLINK_ST_PEER_CLOSED, "server close: state not closed\n");
+		usblinkSockClose(h);
+		h = -1;
+		result("Server closes after 10000 bytes: OK\n");
+	}
+
+	/* 6. all channels at once, twice: ids must come back after closing */
+	for (int round = 0; round < 2; round++) {
+		for (many_open = 0; many_open < 20; many_open++) {
+			many[many_open] = open_service('E');
+			CHECK(many[many_open] > 0, "20 channels: open %d (round %d) failed 0x%08X\n", many_open, round,
+			      many[many_open]);
+		}
+		for (int i = 0; i < many_open; i++) {
+			unsigned char m[8];
+			for (int k = 0; k < 8; k++) {
+				m[k] = pattern(i, k);
+			}
+			CHECK(send_all(many[i], m, 8, 2000000) == 8, "20 channels: send %d failed\n", i);
+		}
+		for (int i = 0; i < many_open; i++) {
+			unsigned char m[8];
+			CHECK(recv_all(many[i], m, 8, 3000000) == 8 && m[7] == pattern(i, 7), "20 channels: echo %d bad\n", i);
+		}
+		for (int i = 0; i < many_open; i++) {
+			usblinkSockClose(many[i]);
+		}
+		many_open = 0;
+		/* Closed channels are free once the PC confirms. */
+		UsbLinkStatus st;
+		SceUInt64 deadline = now_us() + 2000000;
+		do {
+			sceKernelDelayThread(10000);
+			st.size = sizeof(st);
+			usblinkGetStatus(&st);
+		} while (st.channels_open != 0 && now_us() < deadline);
+		CHECK(st.channels_open == 0, "20 channels: %d still open after closing\n", st.channels_open);
+	}
+	result("20 channels at once, twice: OK\n");
+
+out:
+	if (h > 0) {
+		usblinkSockClose(h);
+	}
+	for (int i = 0; i < many_open; i++) {
+		usblinkSockClose(many[i]);
+	}
+	{
+		UsbLinkStatus st;
+		st.size = sizeof(st);
+		usblinkGetStatus(&st);
+		result("Channel counters: opens %u, failed %u, rx %u B, tx %u B, dropped %u B\n", st.opens,
+		       st.open_fails, st.ch_rx_bytes, st.ch_tx_bytes, st.ch_dropped);
+	}
+	result("STREAM TESTS: %s\n", g_test_failed ? "FAIL" : "PASS");
+
+	/* Send the results to the PC tool for its report. */
+	int r = open_service('R');
+	if (r > 0) {
+		send_all(r, g_results, g_results_len, 3000000);
+		usblinkSockClose(r);
+	}
+}
+
+static int test_thread(SceSize args, void *argp)
+{
+	run_stream_tests();
+	g_test_state = 2;
+	return 0;
+}
+
+static void start_stream_tests(void)
+{
+	g_test_state = 1;
+	SceUID th = sceKernelCreateThread("stream_tests", test_thread, 0x30, 0x8000, PSP_THREAD_ATTR_USER, NULL);
+	if (th < 0) {
+		g_test_state = 0;
+		return;
+	}
+	sceKernelStartThread(th, 0, NULL);
 }
 
 static void draw(const UsbLinkStatus *st, SceUID mod, int start_ret, int running)
@@ -164,11 +505,13 @@ static void draw(const UsbLinkStatus *st, SceUID mod, int start_ret, int running
 	       st->tx_bytes, st->tx_frames);
 	printf("Echoes %u   Bad frames %u                        \n", st->echo_frames, st->bad_frames);
 	printf("Last error: 0x%08X %-24s\n", st->last_error, st->last_error_where);
+	printf("Relay: %-4s  channels open %-3d  opens %u  stream rx %u B tx %u B     \n",
+	       st->bridge_up ? "up" : "down", st->channels_open, st->opens, st->ch_rx_bytes, st->ch_tx_bytes);
 	printf("\nControl requests seen: %u  (responses done %d, rc %d)    \n", st->ctrl_total, st->ctrl_sent_done,
 	       st->ctrl_sent_retcode);
 
-	unsigned int count = st->ctrl_total < 10 ? st->ctrl_total : 10;
-	for (unsigned int i = 0; i < 10; i++) {
+	unsigned int count = st->ctrl_total < 4 ? st->ctrl_total : 4;
+	for (unsigned int i = 0; i < 4; i++) {
 		if (i < count) {
 			const UsbLinkCtrlEntry *e = &st->ctrl[(st->ctrl_total - count + i) % USBLINK_CTRL_LOG_SIZE];
 			printf(" %02X %02X %04X %04X %04X %-28s\n", e->bmRequestType, e->bRequest, e->wValue, e->wIndex,
@@ -176,6 +519,17 @@ static void draw(const UsbLinkStatus *st, SceUID mod, int start_ret, int running
 		} else {
 			printf("%-66s\n", "");
 		}
+	}
+	printf("\n");
+	if (g_test_state == 0) {
+		printf("Stream tests: waiting for the PC tool to relay connections   \n");
+	} else if (g_test_state == 1) {
+		printf("Stream tests: running...                                     \n");
+	} else {
+		pspDebugScreenSetTextColor(g_test_failed ? 0x4040FF : 0x40FF40);
+		printf("Stream tests: %s   (TRIANGLE: run again)                     \n", g_test_failed ? "FAIL" : "PASS");
+		pspDebugScreenSetTextColor(0xFFFFFF);
+		printf("%s", g_results);
 	}
 	printf("\nSTART: stop and quit     Log: usbtest_log.txt\n");
 }
@@ -200,6 +554,7 @@ int main(int argc, char *argv[])
 	int start_ret = 0;
 	unsigned int prev_buttons = 0;
 	unsigned int frame = 0;
+	int test_session = -1;
 	UsbLinkStatus st;
 	memset(&st, 0, sizeof(st));
 
@@ -222,6 +577,13 @@ int main(int argc, char *argv[])
 		if (running) {
 			st.size = sizeof(st);
 			usblinkGetStatus(&st);
+			/* Once per PC tool run (each HELLO starts a new session), and on TRIANGLE. */
+			if (st.bridge_up && g_test_state != 1 &&
+			    (st.session != test_session || (pressed & PSP_CTRL_TRIANGLE))) {
+				test_session = st.session;
+				pspDebugScreenClear();
+				start_stream_tests();
+			}
 			if ((frame % 60) == 0) {
 				write_log(&st, mod, start_ret);
 			}
