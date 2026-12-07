@@ -1,0 +1,24 @@
+# usblink.prx exports
+PSP_BEGIN_EXPORTS
+
+PSP_EXPORT_START(syslib, 0, 0x8000)
+PSP_EXPORT_FUNC(module_start)
+PSP_EXPORT_FUNC(module_stop)
+PSP_EXPORT_VAR(module_info)
+PSP_EXPORT_END
+
+# Callable from user mode (syscalls): used by the PSP-Connect EBOOTs.
+PSP_EXPORT_START(usblink, 0, 0x4001)
+PSP_EXPORT_FUNC(usblinkStart)
+PSP_EXPORT_FUNC(usblinkStop)
+PSP_EXPORT_FUNC(usblinkGetStatus)
+PSP_EXPORT_END
+
+# Callable from other kernel modules (the aemu plugin, later).
+PSP_EXPORT_START(usblink_driver, 0, 0x0001)
+PSP_EXPORT_FUNC(usblinkStart)
+PSP_EXPORT_FUNC(usblinkStop)
+PSP_EXPORT_FUNC(usblinkGetStatus)
+PSP_EXPORT_END
+
+PSP_END_EXPORTS

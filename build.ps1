@@ -1,0 +1,59 @@
+# PSP-Connect build script (Windows). Everything compiles inside Docker; only Docker Desktop is needed.
+#
+#   .\build.ps1            build PSP and PC parts, run tests, collect results in .\out
+#   .\build.ps1 psp        PSP parts only
+#   .\build.ps1 pc         PC parts only (runs Rust unit tests too)
+param([ValidateSet('all', 'psp', 'pc')][string]$What = 'all')
+
+$ErrorActionPreference = 'Continue'
+$Root = $PSScriptRoot
+$Out = Join-Path $Root 'out'
+
+function Invoke-Native([string]$CommandLine) {
+    cmd /c "$CommandLine 2>&1"
+    if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $CommandLine" }
+}
+
+function Ensure-Docker {
+    cmd /c "docker info >nul 2>&1"
+    if ($LASTEXITCODE -eq 0) { return }
+    Write-Host 'Starting Docker Desktop...'
+    Start-Process 'C:\Program Files\Docker\Docker\Docker Desktop.exe'
+    $deadline = (Get-Date).AddMinutes(4)
+    do {
+        Start-Sleep -Seconds 5
+        cmd /c "docker info >nul 2>&1"
+    } while ($LASTEXITCODE -ne 0 -and (Get-Date) -lt $deadline)
+    if ($LASTEXITCODE -ne 0) { throw 'Docker did not start' }
+}
+
+function Ensure-Image([string]$Tag, [string]$Dockerfile, [string]$Context) {
+    cmd /c "docker image inspect $Tag >nul 2>&1"
+    if ($LASTEXITCODE -eq 0) { return }
+    Write-Host "Building Docker image $Tag (first time only)..."
+    Invoke-Native "docker build -f `"$Dockerfile`" -t $Tag `"$Context`""
+}
+
+function Build-Psp {
+    Ensure-Image 'pspconnect-psp' "$Root\psp\aemu\Dockerfile" "$Root\psp\aemu"
+    Invoke-Native "docker run --rm -v `"${Root}:/src`" --entrypoint bash pspconnect-psp -l /src/tools/build-psp.sh"
+
+    $game = Join-Path $Out 'PSP\GAME\PSPConnectUSBTest'
+    New-Item -ItemType Directory -Force $game | Out-Null
+    Copy-Item "$Root\psp\usbtest\EBOOT.PBP" $game -Force
+    Copy-Item "$Root\psp\usblink\usblink.prx" $game -Force
+}
+
+function Build-Pc {
+    Ensure-Image 'pspconnect-rust' "$Root\tools\docker\rust.Dockerfile" "$Root\tools\docker"
+    $common = "docker run --rm -v `"${Root}:/work`" -v pspconnect-cargo:/usr/local/cargo/registry -v pspconnect-target:/work/pc/target -w /work/pc"
+    Write-Host '== Rust unit tests'
+    Invoke-Native "$common pspconnect-rust cargo test --workspace"
+    Write-Host '== Windows build'
+    Invoke-Native "$common -e RUSTFLAGS=-Ctarget-feature=+crt-static pspconnect-rust bash -c `"cargo build --release --target x86_64-pc-windows-gnu --workspace && mkdir -p /work/out/PC && cp target/x86_64-pc-windows-gnu/release/*.exe /work/out/PC/`""
+}
+
+Ensure-Docker
+if ($What -in 'all', 'psp') { Build-Psp }
+if ($What -in 'all', 'pc') { Build-Pc }
+Write-Host "`nDone. Results are in $Out"

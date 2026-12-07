@@ -1,0 +1,144 @@
+//! USB link client: talks to usblink.prx on the PSP over two bulk endpoints.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use nusb::transfer::{Bulk, In, Out};
+use nusb::{DeviceInfo, Endpoint, MaybeFuture};
+use pspconnect_link::frame::{self, Decoder, Frame};
+
+pub const PSP_VID: u16 = 0x054C;
+pub const PID_PLAIN: u16 = 0xC0DE;
+pub const PID_WCID: u16 = 0xC0DF;
+/// The PSP in the XMB's "USB Connection" (memory stick) mode: "PSP Type A".
+/// 0x02D2 was seen on a PSP-3000; 0x01C8 is the older ID.
+pub const PIDS_PSP_MASS_STORAGE: [u16; 2] = [0x02D2, 0x01C8];
+
+const EP_OUT: u8 = 0x02;
+const EP_IN: u8 = 0x81;
+const IN_TRANSFER_SIZE: usize = 16384;
+const IN_TRANSFERS: usize = 4;
+
+pub struct UsbLink {
+    ep_out: Endpoint<Bulk, Out>,
+    ep_in: Endpoint<Bulk, In>,
+    decoder: Decoder,
+    ready: VecDeque<Frame>,
+    _iface: nusb::Interface,
+    _device: nusb::Device,
+}
+
+impl UsbLink {
+    pub fn open(info: &DeviceInfo) -> Result<Self> {
+        let device = info.open().wait().context("opening the USB device")?;
+        let iface = device.claim_interface(0).wait().context("claiming interface 0")?;
+        let ep_out = iface.endpoint::<Bulk, Out>(EP_OUT).context("opening bulk OUT endpoint 0x02")?;
+        let mut ep_in = iface.endpoint::<Bulk, In>(EP_IN).context("opening bulk IN endpoint 0x81")?;
+        for _ in 0..IN_TRANSFERS {
+            let buf = ep_in.allocate(IN_TRANSFER_SIZE);
+            ep_in.submit(buf);
+        }
+        Ok(Self { ep_out, ep_in, decoder: Decoder::new(), ready: VecDeque::new(), _iface: iface, _device: device })
+    }
+
+    pub fn max_packet_size(&self) -> usize {
+        self.ep_in.max_packet_size()
+    }
+
+    /// Send already-encoded frames in one USB write (padding rule applied).
+    pub fn send_raw(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        frame::pad_for_usb(&mut bytes);
+        self.ep_out.submit(bytes.into());
+        let c = self
+            .ep_out
+            .wait_next_complete(Duration::from_secs(3))
+            .ok_or_else(|| anyhow!("USB write timed out (the PSP is not reading)"))?;
+        c.status.map_err(|e| anyhow!("USB write failed: {e:?}"))?;
+        Ok(())
+    }
+
+    pub fn send(&mut self, kind: u8, channel: u8, payload: &[u8]) -> Result<()> {
+        let mut out = Vec::with_capacity(frame::HEADER_LEN + payload.len());
+        frame::encode_into(&mut out, kind, channel, payload).map_err(|e| anyhow!("{e:?}"))?;
+        self.send_raw(out)
+    }
+
+    /// Next frame from the PSP, or None on timeout.
+    pub fn recv(&mut self, timeout: Duration) -> Result<Option<Frame>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(f) = self.ready.pop_front() {
+                return Ok(Some(f));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let Some(c) = self.ep_in.wait_next_complete(deadline - now) else {
+                return Ok(None);
+            };
+            if let Err(e) = c.status {
+                bail!("USB read failed: {e:?}");
+            }
+            let frames = self.decoder.push(&c.buffer[..]);
+            self.ready.extend(frames);
+            let mut buf = c.buffer;
+            buf.clear();
+            self.ep_in.submit(buf);
+        }
+    }
+
+    /// Send a request and wait for its reply (type | 0x80) on the same channel.
+    pub fn request(&mut self, kind: u8, channel: u8, payload: &[u8], timeout: Duration) -> Result<Frame> {
+        self.send(kind, channel, payload)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.recv(left)? {
+                Some(f) if f.kind == (kind | frame::FRAME_REPLY) && f.channel == channel => return Ok(f),
+                Some(_) => continue, // stale reply from an earlier request
+                None => bail!("no reply from the PSP within {timeout:?}"),
+            }
+        }
+    }
+
+    pub fn decoder_bad_frames(&self) -> u64 {
+        self.decoder.bad_frames
+    }
+}
+
+pub fn find_psp(devices: &[DeviceInfo]) -> Option<&DeviceInfo> {
+    devices
+        .iter()
+        .find(|d| d.vendor_id() == PSP_VID && (d.product_id() == PID_PLAIN || d.product_id() == PID_WCID))
+}
+
+pub fn psp_in_mass_storage_mode(devices: &[DeviceInfo]) -> bool {
+    devices.iter().any(|d| d.vendor_id() == PSP_VID && PIDS_PSP_MASS_STORAGE.contains(&d.product_id()))
+}
+
+/// Name of the Windows driver bound to the device, if any (e.g. "WinUSB").
+pub fn driver_name(info: &DeviceInfo) -> Option<String> {
+    #[cfg(windows)]
+    {
+        info.driver().map(|s| s.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = info;
+        Some("(not Windows)".to_string())
+    }
+}
+
+pub fn has_winusb(info: &DeviceInfo) -> bool {
+    #[cfg(windows)]
+    {
+        driver_name(info).map(|d| d.eq_ignore_ascii_case("winusb")).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = info;
+        true
+    }
+}

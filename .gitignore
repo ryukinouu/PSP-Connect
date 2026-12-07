@@ -1,0 +1,13 @@
+# build output
+/out/
+/pc/target/
+*.o
+*.elf
+*.prx
+*.PBP
+*.SFO
+psp/**/dist/
+psp/**/dist_*/
+# generated syscall stubs
+psp/usbtest/usblink.S
+psp/usbtest/usblink_driver.S
