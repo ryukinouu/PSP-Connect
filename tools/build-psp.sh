@@ -2,6 +2,9 @@
 # Builds the PSP parts of PSP-Connect. Runs inside the pspconnect-psp container with the repo at /src.
 #
 #   psp/usblink, psp/usbtest   built in place
+#   psp/hudtest                the in-game menu's test for PPSSPP (tools/hud_ppsspp.py), built in place
+#   the in-game menu           also built for this PC, drawn and checked (tools/hud_preview);
+#                              its pictures go to /src/out/hud-preview
 #   psp/aemu (PSP-Connect build: online over USB)
 #                              built in a copy under /tmp; the memory stick files go to
 #                              /src/out/memstick (kd/ and SEPLUGINS/, as on the memory stick)
@@ -13,6 +16,23 @@ for d in usblink usbtest; do
   make -C "/src/psp/$d" clean >/dev/null
   make -C "/src/psp/$d"
 done
+
+echo "== the in-game menu, drawn on this PC"
+# Every screen is drawn and checked (tools/hud_preview/preview.c); only the verdict is shown.
+if ! bash /src/tools/hud_preview/run.sh >/tmp/hud-preview.log 2>&1; then
+  cat /tmp/hud-preview.log
+  echo "the in-game menu's checks failed"
+  exit 1
+fi
+tail -n 1 /tmp/hud-preview.log
+echo "== psp/hudtest"
+make -C /src/psp/hudtest clean >/dev/null
+# hud.c is aemu's, with its old warnings: show only errors.
+if ! make -C /src/psp/hudtest >/tmp/hudtest-build.log 2>&1; then
+  grep -E 'error|Error|undefined reference' /tmp/hudtest-build.log | head -40
+  echo "hudtest build failed"
+  exit 1
+fi
 
 # AEMU_LOG (build.ps1 -PspLog): what aemu writes to ms0:/atpro.log while a game runs.
 #   release  nothing (the default: each log line is a memory stick write, which slows games)

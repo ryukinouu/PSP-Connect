@@ -8,6 +8,7 @@
 *.SFO
 psp/**/dist/
 psp/**/dist_*/
+__pycache__/
 # generated syscall stubs
 psp/usbtest/usblink.S
 psp/usbtest/usblink_driver.S

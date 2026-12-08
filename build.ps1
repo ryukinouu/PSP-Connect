@@ -3,7 +3,8 @@
 #   .\build.ps1            build PSP and PC parts, run tests, collect results in .\out
 #                          (out\PC: the PC programs, PSP-Connect.exe being the app; out\memstick:
 #                          PSP-Connect's PSP files and out\server: the game server, both built into
-#                          the PC programs; out\PSP: the USB test app)
+#                          the PC programs; out\PSP: the USB test app; out\hud-preview: every screen
+#                          of the in-game menu as drawn and checked on the PC, see tools\hud_preview)
 #   .\build.ps1 psp        PSP parts only
 #   .\build.ps1 pc         PC parts only (runs Rust unit tests too)
 #   -PspLog debug|trace    PSP files that log to ms0:/atpro.log (debug: lobby and errors; trace: every

@@ -120,7 +120,13 @@ SceKernelSysClock delete_press_start, delete_press_end;
 uint64_t lastbatteryquery = 0;
 
 // Paint HUD Overlay
+#ifdef PSPCONNECT
+// PSP-Connect's menu is in raven/hud_raven.inc (included below). This one is what it falls
+// back on where it cannot draw.
+static void drawInfoPlain(CANVAS * canvas)
+#else
 void drawInfo(CANVAS * canvas)
+#endif
 {
 	// Online Mode
 	if(onlinemode)
@@ -270,7 +276,11 @@ void drawInfo(CANVAS * canvas)
 }
 
 // Paint Notification Overlay
+#ifdef PSPCONNECT
+static void drawNotificationPlain(CANVAS * canvas)
+#else
 void drawNotification(CANVAS * canvas)
+#endif
 {
 	// New Incoming Server Notice
 	if(showservernotification)
@@ -292,6 +302,11 @@ void drawNotification(CANVAS * canvas)
 		drawSmallFont(canvas, text, GET_MIDDLE_ALIGN_X(text), BOTTOM_LINE, RGB_8888(0x00, 0xFF, 0x00));
 	}
 }
+
+#ifdef PSPCONNECT
+// The menu and the notice in Raven Suite's look
+#include "raven/hud_raven.inc"
+#endif
 
 // Add Chat Log
 void addChatLog(char * nickname, char * text)

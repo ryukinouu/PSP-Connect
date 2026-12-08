@@ -43,9 +43,12 @@ USE_KERNEL_LIBS = 1
 
 LDFLAGS = -nostartfiles
 
-# PSP-Connect: online over USB instead of Wi-Fi
+# PSP-Connect: online over USB instead of Wi-Fi, and the menu in Raven Suite's look
 ifeq ($(PSPCONNECT), 1)
 CFLAGS += -DPSPCONNECT=1
+OBJS += raven/rsui.o raven/rsfont.o
+hud.o: raven/hud_raven.inc raven/rsui.h
+main.o: raven/rsui.h
 endif
 
 PSPSDK=$(shell psp-config --pspsdk-path)

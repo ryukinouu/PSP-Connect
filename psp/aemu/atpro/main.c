@@ -38,6 +38,9 @@
 #include "logs.h"
 #include "systemctrl.h"
 #include "game_patches.h"
+#ifdef PSPCONNECT
+#include "raven/rsui.h"
+#endif
 
 #define FAKE_FAT 0
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
@@ -58,6 +61,12 @@ int running = 0;
 
 // HUD Overlay Flag
 int hud_on = 0;
+
+#ifdef PSPCONNECT
+// How long START has been held in the menu, towards leaving the game, in microseconds:
+// the menu shows it (raven/hud_raven.inc)
+unsigned int hud_exit_held = 0;
+#endif
 
 // Render-Wait State Flag
 int wait = 0;
@@ -2693,6 +2702,35 @@ static void pspconnect_projector_net_ready(void)
 }
 #endif
 
+#ifdef PSPCONNECT
+// The in-game menu has the GE draw its panels, and what the GE reads has to lie in the game's
+// memory: the GE is not let into the kernel's, where this module is (raven/rsui.h). A small
+// block from the top of the game's memory, taken once, before the game starts and counts
+// what is free, and kept for as long as the game runs.
+static void pspconnect_menu_memory(void)
+{
+	static int asked = 0;
+	SceUID block;
+	void * memory;
+
+	if (asked)
+		return;
+	asked = 1;
+
+	block = sceKernelAllocPartitionMemory(2, "PSP-Connect menu", PSP_SMEM_High, RS_GE_MEMORY, NULL);
+	if (block < 0)
+	{
+		printk("%s: no memory for the menu's GE lists, 0x%x\n", __func__, block);
+		rs_log("start: no memory for the GE's lists; answer", block, 0, 0);
+		return;
+	}
+	memory = sceKernelGetBlockHeadAddr(block);
+	printk("%s: the menu's GE lists are at 0x%x\n", __func__, (unsigned int)memory);
+	rs_log("start: memory for the GE's lists; block, size", (u32)memory, block, RS_GE_MEMORY);
+	rs_ge_memory(memory, RS_GE_MEMORY);
+}
+#endif
+
 int online_patcher(SceModule2 * module)
 {
 	// Try to do this before stargate
@@ -2715,6 +2753,10 @@ int online_patcher(SceModule2 * module)
 		printk("%s: guessing this is the game, %s text_addr 0x%x\n", __func__, module->modname, module->text_addr);
 
 		game_module = module;
+
+		#ifdef PSPCONNECT
+		pspconnect_menu_memory();
+		#endif
 
 		#if defined(PSPCONNECT) && defined(DEBUG)
 		pspconnect_log_imports(module);
@@ -3185,6 +3227,10 @@ int input_thread(SceSize args, void * argp)
 			// Pass Event to HUD Handler
 			else handleKeyEvent(prev_buttons, curr_buttons);
 		}
+
+#ifdef PSPCONNECT
+		hud_exit_held = (hud_on && is_exit_button_pressed) ? (exit_press_end.low - exit_press_start.low) : 0;
+#endif
 		
 		// No-Wait State
 		if(wait == 0)
