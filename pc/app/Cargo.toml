@@ -19,10 +19,16 @@ path = "src/bin/pspconnect.rs"
 name = "pspconnect-usbtest"
 path = "src/bin/pspconnect-usbtest.rs"
 
+# The app window (Windows only; elsewhere it says so and exits).
+[[bin]]
+name = "PSP-Connect"
+path = "src/bin/window/main.rs"
+
 [dependencies]
 pspconnect-link = { path = "../link" }
 nusb = "0.2"
 anyhow = "1"
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
@@ -35,4 +41,15 @@ windows = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
+windows-numerics = "0.2"

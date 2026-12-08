@@ -48,7 +48,7 @@ pub fn find_psp_drives() -> Vec<PspDrive> {
     drives
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppStatus {
     Missing,
     Outdated,
@@ -193,7 +193,7 @@ pub fn find_usb_conflicts(drive: &PspDrive) -> Vec<UsbConflict> {
 
 /// Keep a copy of PLUGINS.TXT as it was before PSP-Connect first changed it.
 fn backup_plugins_txt(plugins_txt: &Path, text: &str) -> std::io::Result<PathBuf> {
-    let backup = plugins_txt.with_extension("TXT.pspconnect-backup");
+    let backup = backup_path(plugins_txt);
     if !backup.exists() {
         write_synced(&backup, text.as_bytes())?;
     }
@@ -266,7 +266,7 @@ pub fn install_memstick_files(drive: &PspDrive) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginState {
     /// A line runs the plugin in UMD/ISO games.
     Enabled,
@@ -337,6 +337,89 @@ pub fn enable_plugin(drive: &PspDrive) -> std::io::Result<PathBuf> {
     Ok(txt)
 }
 
+/// The file name of a plugin path ("ms0:/SEPLUGINS/psp-projector.prx" -> "psp-projector.prx").
+pub fn plugin_file_name(path: &str) -> String {
+    path.rsplit(['/', '\\', ':']).next().unwrap_or(path).to_string()
+}
+
+fn backup_path(plugins_txt: &Path) -> PathBuf {
+    plugins_txt.with_extension("TXT.pspconnect-backup")
+}
+
+/// PLUGINS.TXT text with PSP-Connect's plugin turned off, and the plugins that `was_on` (the
+/// backup kept before PSP-Connect's first change) had on and that `uses_usb` turned back on.
+/// Also returns the file names of the plugins turned back on.
+pub fn handed_back(text: &str, was_on: &str, is_ours: impl Fn(&str) -> bool, uses_usb: impl Fn(&str) -> bool) -> (String, Vec<String>) {
+    let before: Vec<(String, String)> = parse_plugins_txt(was_on)
+        .into_iter()
+        .filter(|l| l.enabled)
+        .map(|l| (l.runlevel.to_ascii_lowercase(), l.path.to_ascii_lowercase()))
+        .collect();
+    let mut out = text.to_string();
+    let mut restored = Vec::new();
+    for line in parse_plugins_txt(text) {
+        if is_ours(&line.path) {
+            if line.enabled {
+                out = set_plugin_enabled(&out, line.line_index, false);
+            }
+        } else if !line.enabled
+            && runs_in_games(&line.runlevel)
+            && before.contains(&(line.runlevel.to_ascii_lowercase(), line.path.to_ascii_lowercase()))
+            && uses_usb(&line.path)
+        {
+            out = set_plugin_enabled(&out, line.line_index, true);
+            let name = plugin_file_name(&line.path);
+            if !restored.contains(&name) {
+                restored.push(name);
+            }
+        }
+    }
+    (out, restored)
+}
+
+fn hand_back_plan(drive: &PspDrive, txt: &Path) -> Option<(String, String, Vec<String>)> {
+    let text = std::fs::read_to_string(txt).ok()?;
+    let was_on = std::fs::read_to_string(backup_path(txt)).unwrap_or_default();
+    let dir = txt.parent().unwrap_or(&drive.root).to_path_buf();
+    let uses_usb = |p: &str| std::fs::read(resolve_plugin_path(drive, &dir, p)).map(|b| prx_uses_usb_port(&b)).unwrap_or(false);
+    let (new, restored) = handed_back(&text, &was_on, |p| same_plugin(drive, &dir, p), uses_usb);
+    Some((text, new, restored))
+}
+
+/// The USB plugins (file names) that `hand_usb_back` would turn back on.
+pub fn usb_plugins_to_restore(drive: &PspDrive) -> Vec<String> {
+    let mut names = Vec::new();
+    for txt in plugins_txt_files(drive) {
+        if let Some((_, _, restored)) = hand_back_plan(drive, &txt) {
+            for n in restored {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Gives the USB port back: turns PSP-Connect's plugin off, and turns back on the USB plugins
+/// (such as psp-projector) that were on before PSP-Connect's first change. Returns their names.
+pub fn hand_usb_back(drive: &PspDrive) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for txt in plugins_txt_files(drive) {
+        let Some((text, new, restored)) = hand_back_plan(drive, &txt) else { continue };
+        if new != text {
+            backup_plugins_txt(&txt, &text)?;
+            write_synced(&txt, new.as_bytes())?;
+        }
+        for n in restored {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +472,37 @@ mod tests {
         assert_eq!(with_plugin_enabled("vsh, a.prx, on", ours), "vsh, a.prx, on\numd, ms0:/SEPLUGINS/atpro.prx, on\n");
         assert_eq!(with_plugin_enabled("", ours), "umd, ms0:/SEPLUGINS/atpro.prx, on\n");
         assert!(runs_in_umd_games("game") && runs_in_umd_games("UMD") && !runs_in_umd_games("homebrew"));
+    }
+
+    #[test]
+    fn hands_the_usb_port_back() {
+        let ours = |p: &str| p.eq_ignore_ascii_case(PLUGIN_PATH);
+        let usb = |p: &str| p.contains("projector");
+        // PSP-Connect turned psp-projector off and added its own line.
+        let now = concat!(
+            "umd, ms0:/SEPLUGINS/psp-projector.prx, off\r\n",
+            "homebrew, ms0:/SEPLUGINS/psp-projector.prx, off\r\n",
+            "umd, ms0:/SEPLUGINS/atpro.prx, on\r\n",
+            "homebrew, ms0:/SEPLUGINS/remote.prx, off\r\n",
+        );
+        let backup = concat!(
+            "umd, ms0:/SEPLUGINS/psp-projector.prx, on\r\n",
+            "homebrew, ms0:/SEPLUGINS/psp-projector.prx, on\r\n",
+            "homebrew, ms0:/SEPLUGINS/remote.prx, off\r\n",
+        );
+        let (out, restored) = handed_back(now, backup, ours, usb);
+        assert_eq!(out, concat!(
+            "umd, ms0:/SEPLUGINS/psp-projector.prx, on\r\n",
+            "homebrew, ms0:/SEPLUGINS/psp-projector.prx, on\r\n",
+            "umd, ms0:/SEPLUGINS/atpro.prx, off\r\n",
+            "homebrew, ms0:/SEPLUGINS/remote.prx, off\r\n",
+        ));
+        assert_eq!(restored, vec!["psp-projector.prx".to_string()]);
+        // Without a backup nothing is turned on that the user switched off.
+        let (out, restored) = handed_back(now, "", ours, usb);
+        assert!(out.contains("atpro.prx, off") && out.contains("psp-projector.prx, off") && restored.is_empty());
+        assert_eq!(plugin_file_name("ms0:/SEPLUGINS/psp-projector.prx"), "psp-projector.prx");
+        assert_eq!(plugin_file_name("leda.prx"), "leda.prx");
     }
 
     #[test]

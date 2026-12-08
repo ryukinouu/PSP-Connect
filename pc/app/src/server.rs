@@ -63,11 +63,49 @@ pub struct Bundled {
     log: PathBuf,
 }
 
-pub fn bundled_dir() -> PathBuf {
+// SERVER_FILES: the game server built by pc/server/build-windows.sh (out/server), as
+// (path in its folder, contents). Empty if it was not built before this program.
+include!(concat!(env!("OUT_DIR"), "/server_files.rs"));
+
+fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("server")))
-        .unwrap_or_else(|| PathBuf::from("server"))
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where PSP-Connect keeps its files on this PC: %LOCALAPPDATA%\PSP-Connect (next to the
+/// program if that is not set).
+pub fn data_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("PSP-Connect"),
+        _ => exe_dir(),
+    }
+}
+
+/// The bundled server's folder: the copy built into this program is unpacked to
+/// `data_dir()\server`; a build without one uses `server\` next to the program.
+pub fn bundled_dir() -> PathBuf {
+    if SERVER_FILES.is_empty() {
+        exe_dir().join("server")
+    } else {
+        data_dir().join("server")
+    }
+}
+
+/// Writes the built-in server files that are missing or differ.
+fn unpack_server(dir: &std::path::Path) -> Result<()> {
+    for (rel, bytes) in SERVER_FILES {
+        let path = rel.split('/').fold(dir.to_path_buf(), |p, part| p.join(part));
+        if std::fs::read(&path).map(|b| b == *bytes).unwrap_or(false) {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn port_free(port: u16) -> bool {
@@ -87,14 +125,15 @@ impl Bundled {
     pub fn start() -> Result<Bundled> {
         let dir = bundled_dir();
         let exe = dir.join("aemu_postoffice.exe");
-        if !exe.is_file() {
-            bail!("the game server is missing: expected {}", exe.display());
-        }
         for port in [LOBBY_PORT, RELAY_PORT, STATUS_PORT] {
             if !port_free(port) {
                 bail!("port {port} on this PC is already in use. Is PSP-Connect already running, or another \
                        ad hoc server (for example PPSSPP's built-in one, or an aemu server)? Close it and try again.");
             }
+        }
+        unpack_server(&dir)?;
+        if !exe.is_file() {
+            bail!("the game server is missing: expected {}", exe.display());
         }
         std::fs::write(dir.join("config.json"), CONFIG_JSON)
             .with_context(|| format!("writing {}", dir.join("config.json").display()))?;

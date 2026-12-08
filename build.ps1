@@ -1,8 +1,9 @@
 # PSP-Connect build script (Windows). Everything compiles inside Docker; only Docker Desktop is needed.
 #
 #   .\build.ps1            build PSP and PC parts, run tests, collect results in .\out
-#                          (out\PC: the PC programs and the game server; out\memstick: PSP-Connect's
-#                          PSP files, built into pspconnect.exe; out\PSP: the USB test app)
+#                          (out\PC: the PC programs, PSP-Connect.exe being the app; out\memstick:
+#                          PSP-Connect's PSP files and out\server: the game server, both built into
+#                          the PC programs; out\PSP: the USB test app)
 #   .\build.ps1 psp        PSP parts only
 #   .\build.ps1 pc         PC parts only (runs Rust unit tests too)
 #   -PspLog debug|trace    PSP files that log to ms0:/atpro.log (debug: lobby and errors; trace: every
@@ -52,12 +53,13 @@ function Build-Psp {
 function Build-Pc {
     Ensure-Image 'pspconnect-rust' "$Root\tools\docker\rust.Dockerfile" "$Root\tools\docker"
     $common = "docker run --rm -v `"${Root}:/work`" -v pspconnect-cargo:/usr/local/cargo/registry -v pspconnect-target:/work/pc/target -w /work/pc"
+    # The game server first: the PC programs carry it inside (build.rs embeds out\server).
+    Write-Host '== Game server (aemu_postoffice) for Windows'
+    Invoke-Native "$common pspconnect-rust bash /work/pc/server/build-windows.sh /work/out/server"
     Write-Host '== Rust unit tests'
     Invoke-Native "$common pspconnect-rust cargo test --workspace"
     Write-Host '== Windows build'
     Invoke-Native "$common -e RUSTFLAGS=-Ctarget-feature=+crt-static pspconnect-rust bash -c `"cargo build --release --target x86_64-pc-windows-gnu --workspace && mkdir -p /work/out/PC && cp target/x86_64-pc-windows-gnu/release/*.exe /work/out/PC/`""
-    Write-Host '== Game server (aemu_postoffice) for Windows'
-    Invoke-Native "$common pspconnect-rust bash /work/pc/server/build-windows.sh /work/out/PC/server"
 }
 
 Ensure-Docker

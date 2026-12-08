@@ -9,7 +9,20 @@ static LOG: Mutex<Option<File>> = Mutex::new(None);
 
 /// From now on, everything `say` prints is also appended to `name` next to the exe.
 pub fn open_log(name: &str) -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?.parent()?.join(name);
+    open_log_file(std::env::current_exe().ok()?.parent()?.join(name))
+}
+
+/// A log file grows to this size, then starts over.
+const LOG_LIMIT: u64 = 2 << 20;
+
+/// From now on, everything `say` prints is also appended to `path`.
+pub fn open_log_file(path: PathBuf) -> Option<PathBuf> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path).map(|m| m.len() > LOG_LIMIT).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
     if f.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         let _ = writeln!(f);
@@ -18,7 +31,8 @@ pub fn open_log(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn log(line: &str) {
+/// Keeps a line in the log file only.
+pub fn log(line: &str) {
     if let Some(f) = LOG.lock().unwrap().as_mut() {
         let _ = writeln!(f, "{line}");
     }

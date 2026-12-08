@@ -1,6 +1,8 @@
 // Embeds the PSP files built by tools/build-psp.sh (in out/) so the PC programs can install them:
 //   out/PSP/GAME/PSPConnectUSBTest   the USB test app        -> EBOOT.PBP, usblink.prx in OUT_DIR
 //   out/memstick                     PSP-Connect's files      -> memstick_files.rs in OUT_DIR
+//   out/server                       the game server          -> server_files.rs in OUT_DIR
+// and, for Windows, compiles res/app.rc (icon, manifest, version) into PSP-Connect.exe.
 use std::{env, fs, path::Path, path::PathBuf};
 
 fn collect(dir: &Path, rel: &str, files: &mut Vec<(String, PathBuf)>) {
@@ -54,4 +56,57 @@ fn main() {
     }
     code.push_str("];\n");
     fs::write(out.join("memstick_files.rs"), code).unwrap();
+
+    // The game server (pc/server/build-windows.sh). config.json is left out: the app writes its own.
+    let server = manifest.join("../../out/server");
+    println!("cargo:rerun-if-changed={}", server.display());
+    let mut files = Vec::new();
+    collect(&server, "", &mut files);
+    let mut code = String::from("/// The bundled game server's files: (path in its folder, contents).\n");
+    code.push_str("pub const SERVER_FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, path) in files.iter().filter(|(rel, _)| rel != "config.json") {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let abs = fs::canonicalize(path).unwrap();
+        code.push_str(&format!("    ({rel:?}, include_bytes!({:?})),\n", abs.display().to_string()));
+    }
+    code.push_str("];\n");
+    fs::write(out.join("server_files.rs"), code).unwrap();
+
+    window_resources(&manifest, &out);
+}
+
+/// Icon, manifest (DPI awareness, no elevation) and version information for PSP-Connect.exe,
+/// compiled with MinGW's windres when building for Windows.
+fn window_resources(manifest: &Path, out: &Path) {
+    let target = env::var("TARGET").unwrap_or_default();
+    if !target.ends_with("windows-gnu") {
+        return;
+    }
+    let res = manifest.join("res");
+    println!("cargo:rerun-if-changed={}", res.display());
+    for f in ["app.rc", "app.manifest", "app.ico"] {
+        println!("cargo:rerun-if-changed={}", res.join(f).display());
+    }
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let mut nums: Vec<String> = version.split(['.', '-']).take(3).map(|s| s.parse::<u16>().unwrap_or(0).to_string()).collect();
+    nums.resize(4, "0".into());
+    fs::write(
+        out.join("version.h"),
+        format!("#define PSPC_VERSION \"{version}\"\n#define PSPC_VERSION_NUM {}\n", nums.join(",")),
+    )
+    .unwrap();
+
+    let windres = env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+    let obj = out.join("app_res.o");
+    let status = std::process::Command::new(&windres)
+        .arg("-I").arg(&res)
+        .arg("-I").arg(out)
+        .arg("-O").arg("coff")
+        .arg(res.join("app.rc"))
+        .arg("-o").arg(&obj)
+        .status();
+    match status {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bin=PSP-Connect={}", obj.display()),
+        _ => println!("cargo:warning={windres} failed: PSP-Connect.exe is built without its icon and manifest"),
+    }
 }

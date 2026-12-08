@@ -64,8 +64,25 @@ pub fn install_driver(log: &mut dyn FnMut(String), pid: u16, current: &str) -> R
     if !ask_yes_no("Install the PSP USB driver now?") {
         bail!("driver not installed (you chose not to)");
     }
+    match setup_winusb(pid) {
+        Ok(msg) => log(format!("Driver install: {msg}")),
+        Err(e) => {
+            log(format!("Driver install failed: {e:#}"));
+            log(format!("Manual fallback: {MANUAL_DRIVER_SETUP}"));
+            bail!("no USB driver");
+        }
+    }
+    wait_for_winusb()
+}
 
-    let result = if driver::is_admin() {
+/// How to set the driver up by hand.
+pub const MANUAL_DRIVER_SETUP: &str = "Device Manager > the PSP device > Update driver > Browse my computer > \
+    Let me pick > Universal Serial Bus devices > WinUsb Device.";
+
+/// Sets up WinUSB for the PSP's USB device (product `pid`): Windows asks for administrator
+/// permission once, unless this program already has it. Returns the setup's report.
+pub fn setup_winusb(pid: u16) -> Result<String> {
+    if driver::is_admin() {
         driver::install_winusb(PSP_VID, pid).map(|d| format!("OK: {d}"))
     } else {
         let result_file = std::env::temp_dir().join(format!("pspconnect-driver-{}.txt", std::process::id()));
@@ -78,18 +95,11 @@ pub fn install_driver(log: &mut dyn FnMut(String), pid: u16, current: &str) -> R
         } else {
             Err(anyhow!(msg))
         }
-    };
-    match result {
-        Ok(msg) => log(format!("Driver install: {msg}")),
-        Err(e) => {
-            log(format!("Driver install failed: {e:#}"));
-            log("Manual fallback: Device Manager > the PSP device > Update driver > Browse my computer >".into());
-            log("  Let me pick > Universal Serial Bus devices > WinUsb Device.".into());
-            bail!("no USB driver");
-        }
     }
+}
 
-    // The device restarts with the new driver.
+/// After the driver setup: the device restarts with the new driver. Waits up to 10 s for it.
+pub fn wait_for_winusb() -> Result<DeviceInfo> {
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(250));
         let devices = list_devices();

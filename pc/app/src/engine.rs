@@ -1,0 +1,712 @@
+//! The app's logic without a display, for the window: runs the game server, watches for the
+//! PSP, sets up its memory stick and USB driver when the user asks, and relays the PSP's
+//! connections. The window reads [`Status`] and sends [`Command`]s; the `notify` callback
+//! given to [`Engine::start`] says that something changed.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use nusb::DeviceInfo;
+
+use crate::console::say;
+use crate::driver::local_time;
+use crate::psp::{self, Seen, DRIVER_GRACE};
+use crate::relay::Relay;
+use crate::server::{Bundled, Target, LOBBY_PORT, RELAY_PORT, STATUS_PORT};
+use crate::setup::{self, AppStatus, PluginState, PspDrive};
+use crate::usb::{self, UsbLink};
+
+/// What the PSP's memory stick needs, read while the PSP is in USB Connection mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Memstick {
+    pub root: PathBuf,
+    /// ARK-4's folder is on it.
+    pub ark4: bool,
+    /// This build of the app carries PSP-Connect's PSP files.
+    pub embedded: bool,
+    pub files: AppStatus,
+    /// PSP-Connect's files that are there but differ (an older version, or another aemu install).
+    pub replaced: Vec<String>,
+    pub plugin: PluginState,
+    /// Plugins (file names) that are on in games and would take the USB port.
+    pub conflicts: Vec<String>,
+    /// USB plugins that PSP-Connect turned off and [`Command::GiveUsbBack`] turns back on.
+    pub restorable: Vec<String>,
+}
+
+impl Memstick {
+    fn read(drive: &PspDrive) -> Memstick {
+        let embedded = setup::memstick_files_embedded();
+        let mut conflicts = Vec::new();
+        for c in setup::find_usb_conflicts(drive) {
+            let name = setup::plugin_file_name(&c.line.path);
+            if !conflicts.contains(&name) {
+                conflicts.push(name);
+            }
+        }
+        Memstick {
+            root: drive.root.clone(),
+            ark4: drive.ark4,
+            embedded,
+            files: if embedded { setup::memstick_files_status(drive) } else { AppStatus::Missing },
+            replaced: setup::memstick_files_replaced(drive).iter().map(|s| s.to_string()).collect(),
+            plugin: setup::plugin_state(drive),
+            conflicts,
+            restorable: setup::usb_plugins_to_restore(drive),
+        }
+    }
+
+    /// Nothing left to do on the memory stick.
+    pub fn ready(&self) -> bool {
+        self.embedded && self.files == AppStatus::UpToDate && self.plugin == PluginState::Enabled && self.conflicts.is_empty()
+    }
+
+    fn drive(&self) -> PspDrive {
+        PspDrive { root: self.root.clone(), ark4: self.ark4 }
+    }
+}
+
+/// A PSP connected over USB, relaying.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub since: Instant,
+    pub usb_speed: &'static str,
+    /// usblink.prx's build string.
+    pub psp_build: String,
+    /// The game is in the ad hoc lobby (its lobby connection is open).
+    pub lobby: bool,
+    /// Game connections (relay) open right now.
+    pub game_connections: u32,
+    /// Connections the server refused or could not be reached for.
+    pub refused: u64,
+    pub bytes_to_psp: u64,
+    pub bytes_from_psp: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Phase {
+    /// Starting the game server.
+    Starting,
+    /// The game server could not start, or stopped. [`Command::RetryServer`] tries again.
+    ServerProblem(String),
+    /// No PSP running PSP-Connect. `usb_mode`: a PSP is connected in USB Connection mode,
+    /// but its memory stick has not shown up as a drive (yet).
+    Waiting { usb_mode: bool },
+    /// The PSP is in USB Connection mode and its memory stick is mounted.
+    MemoryStick(Memstick),
+    /// The PSP's game plugin is up; Windows is loading the driver for it.
+    DriverLoading,
+    /// Windows has no WinUSB driver for the PSP: [`Command::InstallDriver`] sets it up.
+    DriverNeeded { pid: u16, current: String },
+    /// Doing what the user asked.
+    Busy { title: String, detail: String },
+    /// Opening the USB link.
+    Connecting,
+    Connected(Session),
+}
+
+/// A room (ad hoc group) in a game on the server.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Room {
+    pub name: String,
+    pub players: Vec<String>,
+}
+
+/// A game being played on the server.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Game {
+    pub name: String,
+    /// Everyone in the game's lobby and rooms. Only players in rooms are listed by name.
+    pub players: u32,
+    pub rooms: Vec<Room>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Status {
+    pub phase: Phase,
+    /// Where the game server is ("this PC", or a host name).
+    pub server: String,
+    /// The game server's status web page, if it has one this app knows of.
+    pub status_page: Option<String>,
+    pub server_log: Option<PathBuf>,
+    /// Who is playing on the server (the bundled server only).
+    pub games: Vec<Game>,
+    /// The last thing that went wrong, until the PSP connects again.
+    pub notice: Option<String>,
+    /// Short messages to show once.
+    pub toasts: VecDeque<String>,
+}
+
+pub enum Command {
+    /// Install or update PSP-Connect's PSP files, turn its plugin on, and turn off the
+    /// plugins that would take the USB port (PLUGINS.TXT is backed up first).
+    SetUpPsp,
+    /// Turn PSP-Connect's plugin off, and the USB plugins it turned off back on.
+    GiveUsbBack,
+    /// Set up WinUSB for the PSP (Windows asks for permission).
+    InstallDriver,
+    /// Start the game server again after a problem.
+    RetryServer,
+    Quit,
+}
+
+pub struct Engine {
+    shared: Arc<Mutex<Status>>,
+    commands: Sender<Command>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    /// Starts the work in its own thread. `notify` is called (from that thread) whenever the
+    /// status changes.
+    pub fn start(target: Target, notify: Box<dyn Fn() + Send>) -> Engine {
+        let shared = Arc::new(Mutex::new(Status {
+            phase: Phase::Starting,
+            server: target.describe(),
+            status_page: matches!(target, Target::Local).then(|| format!("http://127.0.0.1:{STATUS_PORT}/")),
+            server_log: None,
+            games: Vec::new(),
+            notice: None,
+            toasts: VecDeque::new(),
+        }));
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker {
+            target,
+            shared: shared.clone(),
+            notify,
+            commands: rx,
+            server: None,
+            server_problem: None,
+            driverless_since: None,
+            memstick: None,
+            rooms_checked: None,
+            players: None,
+            quit: false,
+        };
+        let worker = thread::spawn(move || worker.run());
+        Engine { shared, commands: tx, worker: Some(worker) }
+    }
+
+    /// The status now; the toasts move to the caller.
+    pub fn poll(&self) -> Status {
+        let mut s = self.shared.lock().unwrap();
+        let copy = s.clone();
+        s.toasts.clear();
+        copy
+    }
+
+    pub fn send(&self, c: Command) {
+        let _ = self.commands.send(c);
+    }
+
+    /// Ends the session (telling the PSP, if one is connected) and the game server. Waits up
+    /// to two seconds: a driver setup still waiting for Windows is left behind.
+    pub fn stop(mut self) {
+        let _ = self.commands.send(Command::Quit);
+        if let Some(w) = self.worker.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !w.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if w.is_finished() {
+                let _ = w.join();
+            }
+        }
+    }
+}
+
+struct Worker {
+    target: Target,
+    shared: Arc<Mutex<Status>>,
+    notify: Box<dyn Fn() + Send>,
+    commands: Receiver<Command>,
+    server: Option<Bundled>,
+    server_problem: Option<String>,
+    driverless_since: Option<Instant>,
+    /// The memory stick as last read, and when.
+    memstick: Option<(Memstick, Instant)>,
+    rooms_checked: Option<Instant>,
+    /// Players (game, name) at the last look, for "joined" and "left" messages (None: not known).
+    players: Option<BTreeSet<(String, String)>>,
+    quit: bool,
+}
+
+const TICK: Duration = Duration::from_millis(300);
+const MEMSTICK_RECHECK: Duration = Duration::from_secs(2);
+const ROOMS_RECHECK: Duration = Duration::from_secs(2);
+
+fn kb(bytes: u64) -> String {
+    format!("{} KB", bytes.div_ceil(1024))
+}
+
+impl Worker {
+    fn run(mut self) {
+        say(&format!("{}  PSP-Connect {} started; game server: {}", local_time(), env!("CARGO_PKG_VERSION"), self.target.describe()));
+        while !self.quit {
+            if self.server_ok() {
+                self.poll_rooms();
+                self.look_for_psp();
+            } else if let Some(p) = self.server_problem.clone() {
+                self.set_phase(Phase::ServerProblem(p));
+            }
+            if !self.quit {
+                self.wait(TICK);
+            }
+        }
+        self.server = None;
+        say(&format!("{}  PSP-Connect closed.", local_time()));
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Status) -> bool) {
+        let changed = f(&mut self.shared.lock().unwrap());
+        if changed {
+            (self.notify)();
+        }
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.update(|s| {
+            if s.phase == phase {
+                return false;
+            }
+            s.phase = phase;
+            true
+        });
+    }
+
+    fn phase(&self) -> Phase {
+        self.shared.lock().unwrap().phase.clone()
+    }
+
+    fn toast(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.update(|s| {
+            s.toasts.push_back(text);
+            true
+        });
+    }
+
+    fn set_notice(&self, notice: Option<String>) {
+        if let Some(n) = &notice {
+            say(&format!("{}  {n}", local_time()));
+        }
+        self.update(|s| {
+            if s.notice == notice {
+                return false;
+            }
+            s.notice = notice;
+            true
+        });
+    }
+
+    /// Waits for `time`, doing any commands that arrive.
+    fn wait(&mut self, time: Duration) {
+        let deadline = Instant::now() + time;
+        while !self.quit {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.commands.recv_timeout(left) {
+                Ok(c) => self.command(c),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => self.quit = true,
+            }
+        }
+    }
+
+    fn command(&mut self, c: Command) {
+        match c {
+            Command::Quit => self.quit = true,
+            Command::RetryServer => self.server_problem = None,
+            Command::SetUpPsp => {
+                if let Phase::MemoryStick(m) = self.phase() {
+                    self.set_up_psp(&m);
+                }
+            }
+            Command::GiveUsbBack => {
+                if let Phase::MemoryStick(m) = self.phase() {
+                    self.give_usb_back(&m);
+                }
+            }
+            Command::InstallDriver => {
+                if let Phase::DriverNeeded { pid, .. } = self.phase() {
+                    self.install_driver(pid);
+                }
+            }
+        }
+    }
+
+    // ---- game server ---------------------------------------------------------------
+
+    /// Whether the game server is up, starting it if needed (and not failed).
+    fn server_ok(&mut self) -> bool {
+        if !matches!(self.target, Target::Local) {
+            return true;
+        }
+        if let Some(server) = self.server.as_mut() {
+            match server.exited() {
+                None => return true,
+                Some(e) => {
+                    say(&format!("{}  {e}", local_time()));
+                    self.server = None;
+                    self.server_problem = Some(e);
+                    self.players = None;
+                    self.update(|s| {
+                        s.games.clear();
+                        true
+                    });
+                    return false;
+                }
+            }
+        }
+        if self.server_problem.is_some() {
+            return false;
+        }
+        self.set_phase(Phase::Starting);
+        match Bundled::start() {
+            Ok(b) => {
+                say(&format!("{}  Game server running on this PC; its log: {}", local_time(), b.log_path().display()));
+                let log = b.log_path().clone();
+                self.update(|s| {
+                    s.server_log = Some(log);
+                    true
+                });
+                self.server = Some(b);
+                // A new server has no one on it: everyone it lists later has joined.
+                self.players = Some(BTreeSet::new());
+                true
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                say(&format!("{}  The game server did not start: {e}", local_time()));
+                self.server_problem = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Who is playing, from the bundled server's status page; toasts for players who come and go.
+    fn poll_rooms(&mut self) {
+        if !matches!(self.target, Target::Local) || self.server.is_none() {
+            return;
+        }
+        if self.rooms_checked.is_some_and(|t| t.elapsed() < ROOMS_RECHECK) {
+            return;
+        }
+        self.rooms_checked = Some(Instant::now());
+        let Ok(games) = fetch_games(STATUS_PORT) else { return };
+        let now: BTreeSet<(String, String)> = games
+            .iter()
+            .flat_map(|g| g.rooms.iter().flat_map(move |r| r.players.iter().map(move |p| (g.name.clone(), p.clone()))))
+            .collect();
+        if let Some(before) = &self.players {
+            for (game, name) in now.difference(before) {
+                say(&format!("{}  {name} joined {game}", local_time()));
+                self.toast(format!("{name} joined"));
+            }
+            for (game, name) in before.difference(&now) {
+                say(&format!("{}  {name} left {game}", local_time()));
+                self.toast(format!("{name} left"));
+            }
+        }
+        self.players = Some(now);
+        self.update(|s| {
+            if s.games == games {
+                return false;
+            }
+            s.games = games;
+            true
+        });
+    }
+
+    // ---- the PSP -------------------------------------------------------------------
+
+    fn look_for_psp(&mut self) {
+        match psp::find() {
+            Some(Seen::Listed(info)) if usb::has_winusb(&info) => {
+                self.driverless_since = None;
+                self.memstick = None;
+                self.session(&info);
+            }
+            Some(Seen::Listed(info)) => {
+                let current = usb::driver_name(&info).unwrap_or_else(|| "none".into());
+                self.set_phase(Phase::DriverNeeded { pid: info.product_id(), current });
+            }
+            Some(Seen::NoDriver(c)) => {
+                let since = *self.driverless_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < DRIVER_GRACE {
+                    self.set_phase(Phase::DriverLoading);
+                } else {
+                    let current = c.service.clone().unwrap_or_else(|| "none".into());
+                    self.set_phase(Phase::DriverNeeded { pid: c.pid, current });
+                }
+            }
+            None => {
+                self.driverless_since = None;
+                let usb_mode = usb::psp_in_mass_storage_mode(&psp::list_devices());
+                if !usb_mode {
+                    self.memstick = None;
+                    self.set_phase(Phase::Waiting { usb_mode: false });
+                    return;
+                }
+                if self.memstick.as_ref().is_none_or(|(_, t)| t.elapsed() >= MEMSTICK_RECHECK) {
+                    self.read_memstick();
+                }
+                match &self.memstick {
+                    Some((m, _)) => self.set_phase(Phase::MemoryStick(m.clone())),
+                    None => self.set_phase(Phase::Waiting { usb_mode: true }),
+                }
+            }
+        }
+    }
+
+    fn read_memstick(&mut self) {
+        let drives = setup::find_psp_drives();
+        // An ARK-4 memory stick first, if there are several drives with a PSP folder.
+        let drive = drives.iter().find(|d| d.ark4).or(drives.first());
+        self.memstick = drive.map(|d| (Memstick::read(d), Instant::now()));
+    }
+
+    fn busy(&self, title: &str, detail: &str) {
+        self.set_phase(Phase::Busy { title: title.into(), detail: detail.into() });
+    }
+
+    fn set_up_psp(&mut self, m: &Memstick) {
+        let drive = m.drive();
+        let mut problems = Vec::new();
+        say(&format!("{}  Setting up the PSP at {}", local_time(), m.root.display()));
+        if m.embedded && m.files != AppStatus::UpToDate {
+            self.busy("Copying PSP-Connect to the PSP\u{2026}", "Leave the PSP in USB mode until this is done.");
+            if !m.replaced.is_empty() {
+                say(&format!("  replacing: {}", m.replaced.join(", ")));
+            }
+            match setup::install_memstick_files(&drive) {
+                Ok(()) => say("  files copied"),
+                Err(e) => problems.push(format!("copying the files: {e}")),
+            }
+        }
+        if problems.is_empty() && m.plugin != PluginState::Enabled {
+            match setup::enable_plugin(&drive) {
+                Ok(txt) => say(&format!("  plugin turned on in {}", txt.display())),
+                Err(e) => problems.push(format!("turning the plugin on: {e}")),
+            }
+        }
+        for c in setup::find_usb_conflicts(&drive) {
+            match setup::disable_plugin(&c) {
+                Ok(backup) => say(&format!("  turned off {} in {} (backup: {})", c.line.path, c.plugins_txt.display(), backup.display())),
+                Err(e) => problems.push(format!("turning off {}: {e}", setup::plugin_file_name(&c.line.path))),
+            }
+        }
+        self.read_memstick();
+        if problems.is_empty() {
+            self.set_notice(None);
+            self.toast("The PSP is set up");
+        } else {
+            self.set_notice(Some(format!("Setting up the PSP did not finish: {}", problems.join("; "))));
+        }
+        self.after_change();
+    }
+
+    fn give_usb_back(&mut self, m: &Memstick) {
+        say(&format!("{}  Giving the USB port back on the PSP at {}", local_time(), m.root.display()));
+        match setup::hand_usb_back(&m.drive()) {
+            Ok(names) => {
+                say(&format!("  PSP-Connect's plugin off; turned back on: {}", if names.is_empty() { "nothing".to_string() } else { names.join(", ") }));
+                self.toast(if names.is_empty() {
+                    "PSP-Connect's plugin is off".to_string()
+                } else {
+                    format!("{} is back on", names.join(", "))
+                });
+                self.set_notice(None);
+            }
+            Err(e) => self.set_notice(Some(format!("Could not change PLUGINS.TXT: {e}"))),
+        }
+        self.read_memstick();
+        self.after_change();
+    }
+
+    fn after_change(&self) {
+        if let Some((m, _)) = &self.memstick {
+            self.set_phase(Phase::MemoryStick(m.clone()));
+        } else {
+            self.set_phase(Phase::Waiting { usb_mode: true });
+        }
+    }
+
+    fn install_driver(&mut self, pid: u16) {
+        self.busy("Setting up the USB driver\u{2026}", "If Windows asks for permission, choose Yes.");
+        say(&format!("{}  Setting up WinUSB for the PSP ({:04X})", local_time(), pid));
+        let result = psp::setup_winusb(pid).and_then(|msg| {
+            say(&format!("  {msg}"));
+            psp::wait_for_winusb()
+        });
+        match result {
+            Ok(_) => {
+                self.set_notice(None);
+                self.toast("USB driver set up");
+            }
+            Err(e) => self.set_notice(Some(format!(
+                "The USB driver was not set up: {e:#}. To do it by hand: {}",
+                psp::MANUAL_DRIVER_SETUP
+            ))),
+        }
+        // Look again now (a fresh grace period for Windows to load the driver).
+        self.driverless_since = None;
+        self.set_phase(Phase::DriverLoading);
+    }
+
+    /// One PSP connection: handshake, then relay until the link ends.
+    fn session(&mut self, info: &DeviceInfo) {
+        self.set_phase(Phase::Connecting);
+        let started = (|| -> Result<_> {
+            let mut link = UsbLink::open(info)?;
+            let hello = psp::hello(&mut link)?;
+            let relay = Relay::start(link, self.target.resolver()?)?;
+            Ok((hello, relay))
+        })();
+        let (hello, relay) = match started {
+            Ok(x) => x,
+            Err(e) => {
+                self.set_notice(Some(format!("Could not connect to the PSP: {e:#}")));
+                self.set_phase(Phase::Waiting { usb_mode: false });
+                // The device may still be there for a moment: don't spin on it.
+                self.wait(Duration::from_secs(2));
+                return;
+            }
+        };
+        let mut s = Session {
+            since: Instant::now(),
+            usb_speed: psp::speed_name(hello.speed),
+            psp_build: hello.build.clone(),
+            lobby: false,
+            game_connections: 0,
+            refused: 0,
+            bytes_to_psp: 0,
+            bytes_from_psp: 0,
+        };
+        say(&format!("{}  PSP connected ({}, {}).", local_time(), s.usb_speed, s.psp_build));
+        self.set_notice(None);
+        self.toast("PSP connected");
+        self.set_phase(Phase::Connected(s.clone()));
+
+        let mut shown = None;
+        while !relay.link_down() && !self.quit {
+            self.wait(Duration::from_millis(250));
+            if let Some(server) = self.server.as_mut() {
+                if let Some(e) = server.exited() {
+                    say(&format!("{}  {e}", local_time()));
+                    self.server = None;
+                    self.server_problem = Some(e);
+                    break;
+                }
+            }
+            let st = relay.stats();
+            s.lobby = st.open.get(&LOBBY_PORT).copied().unwrap_or(0) > 0;
+            s.game_connections = st.open.get(&RELAY_PORT).copied().unwrap_or(0);
+            s.refused = st.open_failures;
+            s.bytes_to_psp = st.bytes_to_psp;
+            s.bytes_from_psp = st.bytes_from_psp;
+            let now = (s.lobby, s.game_connections, s.refused);
+            if shown != Some(now) {
+                say(&format!("{}  lobby: {}, game connections: {}, refused: {}", local_time(),
+                             if s.lobby { "connected" } else { "not connected" }, s.game_connections, s.refused));
+                shown = Some(now);
+            }
+            self.set_phase(Phase::Connected(s.clone()));
+            self.poll_rooms();
+        }
+        let st = relay.stats();
+        relay.stop();
+        say(&format!("{}  PSP disconnected after {} min ({} to the PSP, {} from it).", local_time(),
+                     s.since.elapsed().as_secs() / 60, kb(st.bytes_to_psp), kb(st.bytes_from_psp)));
+        if !self.quit {
+            self.toast("PSP disconnected");
+            self.set_phase(Phase::Waiting { usb_mode: false });
+            self.wait(Duration::from_secs(2));
+        }
+    }
+}
+
+// ---- the server's status page -----------------------------------------------------------
+
+/// Who is playing on the server on this PC, from its status page (`/data.json`).
+pub fn fetch_games(port: u16) -> Result<Vec<Game>> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
+    s.set_read_timeout(Some(Duration::from_secs(1)))?;
+    s.set_write_timeout(Some(Duration::from_secs(1)))?;
+    s.write_all(b"GET /data.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    let mut reply = Vec::new();
+    s.read_to_end(&mut reply)?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (head, body) = reply.split_once("\r\n\r\n").context("no HTTP reply")?;
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        anyhow::bail!("status page: {}", head.lines().next().unwrap_or(""));
+    }
+    parse_games(body)
+}
+
+fn count(v: &serde_json::Value) -> u32 {
+    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0) as u32
+}
+
+/// Reads aemu_postoffice's `data.json`. Rooms are its groups; players in a game's lobby (not
+/// in a room) are only counted.
+pub fn parse_games(json: &str) -> Result<Vec<Game>> {
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    let mut games = Vec::new();
+    for g in v["games"].as_array().into_iter().flatten() {
+        let rooms = g["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| Room {
+                name: r["name"].as_str().unwrap_or("").to_string(),
+                players: r["users"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| u["name"].as_str().map(str::to_string))
+                    .collect(),
+            })
+            .collect();
+        games.push(Game {
+            name: g["name"].as_str().unwrap_or("?").to_string(),
+            players: count(&g["usercount"]),
+            rooms,
+        });
+    }
+    Ok(games)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_status_page() {
+        let json = r#"{"games":[
+            {"game_ids":["NPJH50355","ULUS10579"],"name":"BlazBlue: Continuum Shift II","usercount":3,
+             "groups":[{"name":"PSPCROOM","channel":1,"usercount":2,
+                        "users":[{"name":"MAHIR","pdp_ports":[1],"ptp_ports":[]},{"name":"PPSSPP","pdp_ports":[],"ptp_ports":[]}]}]},
+            {"game_ids":["ULES00982"],"name":"ULES00982","usercount":"1","groups":[]}
+        ]}"#;
+        let games = parse_games(json).unwrap();
+        assert_eq!(games.len(), 2);
+        assert_eq!(games[0].name, "BlazBlue: Continuum Shift II");
+        assert_eq!(games[0].players, 3);
+        assert_eq!(games[0].rooms, vec![Room { name: "PSPCROOM".into(), players: vec!["MAHIR".into(), "PPSSPP".into()] }]);
+        assert_eq!(games[1].players, 1);
+        assert!(games[1].rooms.is_empty());
+        assert!(parse_games(r#"{"games":[]}"#).unwrap().is_empty());
+        assert!(parse_games("{").is_err());
+    }
+}
