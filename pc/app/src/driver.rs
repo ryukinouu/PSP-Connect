@@ -30,6 +30,21 @@ pub fn find_connected(_vid: u16, _pids: &[u16]) -> Option<Connected> {
 }
 
 #[cfg(not(windows))]
+pub fn interface_ready(_vid: u16, _pid: u16, _interface: u8) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+pub fn install_winusb_shared(_vid: u16, _pid: u16) -> anyhow::Result<String> {
+    anyhow::bail!("driver installation is only needed on Windows")
+}
+
+/// DeviceInterfaceGUID for PSP-Connect's interface of the shared device (the PSP gives the same).
+pub const GUID_PSPCONNECT: &str = "{3C7A1D58-6E2B-4F94-8B0D-7E5C9A1F2B64}";
+/// PSP-Projector's, as its own driver setup writes it.
+pub const GUID_PROJECTOR: &str = "{49D89562-EFF4-4CE7-8B19-5002D9D91B00}";
+
+#[cfg(not(windows))]
 pub fn local_time() -> String {
     format!("{:?}", std::time::SystemTime::now())
 }
@@ -54,10 +69,11 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
 
     use anyhow::{anyhow, bail, Context, Result};
-    use super::Connected;
+    use super::{Connected, GUID_PROJECTOR, GUID_PSPCONNECT};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Devices::DeviceAndDriverInstallation::*;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, RegSetValueExW, KEY_QUERY_VALUE, REG_MULTI_SZ};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -158,6 +174,97 @@ mod imp {
         None
     }
 
+    /// The interfaces of a connected composite device: (interface number, devnode, compatible IDs).
+    fn find_interfaces(set: &DevInfoSet, vid: u16, pid: u16) -> Vec<(u8, SP_DEVINFO_DATA, Vec<String>)> {
+        let prefix = format!("USB\\VID_{vid:04X}&PID_{pid:04X}");
+        let mut out = Vec::new();
+        for index in 0.. {
+            let mut dev = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+            if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut dev) }.is_err() {
+                break;
+            }
+            let ids = registry_strings(set.0, &dev, SPDRP_HARDWAREID);
+            let number = ids.iter().find_map(|id| {
+                let id = id.to_ascii_uppercase();
+                if !id.starts_with(&prefix) {
+                    return None;
+                }
+                u8::from_str_radix(id.rsplit_once("&MI_")?.1.get(..2)?, 16).ok()
+            });
+            if let Some(n) = number {
+                out.push((n, dev, registry_strings(set.0, &dev, SPDRP_COMPATIBLEIDS)));
+            }
+        }
+        out
+    }
+
+    /// The DeviceInterfaceGUIDs value in a devnode's "Device Parameters" key, if there is one.
+    fn interface_guid(set: &DevInfoSet, dev: &SP_DEVINFO_DATA) -> Option<String> {
+        unsafe {
+            let key = SetupDiOpenDevRegKey(set.0, dev, DICS_FLAG_GLOBAL.0, 0, DIREG_DEV, KEY_QUERY_VALUE.0).ok()?;
+            let mut buf = [0u16; 256];
+            let mut size = (buf.len() * 2 - 4) as u32;
+            let mut found = None;
+            for name in [w!("DeviceInterfaceGUIDs"), w!("DeviceInterfaceGUID")] {
+                size = (buf.len() * 2 - 4) as u32;
+                if RegQueryValueExW(key, name, None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut size)).is_ok() {
+                    let text = from_wide(&buf[..(size as usize / 2).min(buf.len())]);
+                    if !text.is_empty() {
+                        found = Some(text);
+                        break;
+                    }
+                }
+            }
+            let _ = size;
+            let _ = RegCloseKey(key);
+            found
+        }
+    }
+
+    /// Whether interface `interface` of the composite device VID/PID has WinUSB and a
+    /// DeviceInterfaceGUID, which is what opening one interface of a composite device needs.
+    pub fn interface_ready(vid: u16, pid: u16, interface: u8) -> bool {
+        let Ok(set) = present_usb_devices() else { return false };
+        find_interfaces(&set, vid, pid).iter().any(|(n, dev, _)| {
+            *n == interface
+                && registry_strings(set.0, dev, SPDRP_SERVICE).first().is_some_and(|s| s.eq_ignore_ascii_case("winusb"))
+                && interface_guid(&set, dev).is_some()
+        })
+    }
+
+    /// Sets up both interfaces of the device shared with PSP-Projector: WinUSB for each, with the
+    /// DeviceInterfaceGUID each program looks for. Interfaces that already have both are left
+    /// alone. Must run as administrator.
+    pub fn install_winusb_shared(vid: u16, pid: u16) -> Result<String> {
+        unsafe {
+            CMP_WaitNoPendingInstallEvents(30_000);
+        }
+        let set = present_usb_devices()?;
+        let interfaces = find_interfaces(&set, vid, pid);
+        if interfaces.is_empty() {
+            bail!("the PSP (USB\\VID_{vid:04X}&PID_{pid:04X}) is not connected");
+        }
+        let mut done = Vec::new();
+        for (n, dev, compatible) in &interfaces {
+            let has_winusb =
+                registry_strings(set.0, dev, SPDRP_SERVICE).first().is_some_and(|s| s.eq_ignore_ascii_case("winusb"));
+            if has_winusb && interface_guid(&set, dev).is_some() {
+                continue;
+            }
+            // PSP-Projector's interface is vendor class, subclass 1, protocol FF.
+            let projector = compatible.iter().any(|c| c.to_ascii_uppercase().contains("SUBCLASS_01&PROT_FF"));
+            let guid = if projector { GUID_PROJECTOR } else { GUID_PSPCONNECT };
+            let mut id_buf = [0u16; 512];
+            unsafe { SetupDiGetDeviceInstanceIdW(set.0, dev, Some(&mut id_buf), None) }
+                .context("reading the device instance ID")?;
+            let instance_id = from_wide(&id_buf);
+            let what = install_winusb_on(&instance_id, Some(guid))
+                .with_context(|| format!("interface {n} ({})", if projector { "PSP-Projector" } else { "PSP-Connect" }))?;
+            done.push(what);
+        }
+        Ok(if done.is_empty() { "both interfaces were already set up".into() } else { done.join("; ") })
+    }
+
     /// Looks for a connected device with this VID and one of these PIDs in Windows' own device
     /// list, which (unlike nusb's) includes devices that have no driver yet.
     pub fn find_connected(vid: u16, pids: &[u16]) -> Option<Connected> {
@@ -195,23 +302,41 @@ mod imp {
         unsafe {
             // If Windows is still busy with a device it just saw, let it finish first.
             CMP_WaitNoPendingInstallEvents(30_000);
-
-            let instance_id = {
-                let present = present_usb_devices()?;
-                let Some((dev, _)) = find_device(&present, vid, &[pid]) else {
-                    bail!("the PSP (USB\\VID_{vid:04X}&PID_{pid:04X}) is not connected");
-                };
-                let mut id_buf = [0u16; 512];
-                SetupDiGetDeviceInstanceIdW(present.0, &dev, Some(&mut id_buf), None)
-                    .context("reading the device instance ID")?;
-                from_wide(&id_buf)
+        }
+        let instance_id = {
+            let present = present_usb_devices()?;
+            let Some((dev, _)) = find_device(&present, vid, &[pid]) else {
+                bail!("the PSP (USB\\VID_{vid:04X}&PID_{pid:04X}) is not connected");
             };
+            let mut id_buf = [0u16; 512];
+            unsafe { SetupDiGetDeviceInstanceIdW(present.0, &dev, Some(&mut id_buf), None) }
+                .context("reading the device instance ID")?;
+            from_wide(&id_buf)
+        };
+        install_winusb_on(&instance_id, None)
+    }
 
+    /// Bind winusb.inf's "WinUsb Device" driver to one devnode; with `guid`, first write it as the
+    /// devnode's DeviceInterfaceGUIDs so programs can find the interface.
+    fn install_winusb_on(instance_id: &str, guid: Option<&str>) -> Result<String> {
+        unsafe {
             let set = DevInfoSet(SetupDiCreateDeviceInfoList(None, None).context("creating a device list")?);
             let mut dev = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
             let id_w = wide(&instance_id);
             SetupDiOpenDeviceInfoW(set.0, PCWSTR(id_w.as_ptr()), None, 0, Some(&mut dev))
                 .with_context(|| format!("opening {instance_id}"))?;
+
+            if let Some(guid) = guid {
+                // Before the install, so the driver's first start registers the interface.
+                let key = SetupDiCreateDevRegKeyW(set.0, &dev, DICS_FLAG_GLOBAL.0, 0, DIREG_DEV, None, None)
+                    .context("opening the device's registry key")?;
+                let mut value: Vec<u16> = guid.encode_utf16().collect();
+                value.extend([0, 0]);
+                let bytes = std::slice::from_raw_parts(value.as_ptr() as *const u8, value.len() * 2);
+                let r = RegSetValueExW(key, w!("DeviceInterfaceGUIDs"), None, REG_MULTI_SZ, Some(bytes));
+                let _ = RegCloseKey(key);
+                r.ok().context("writing DeviceInterfaceGUIDs")?;
+            }
 
             if dev.ClassGuid != USB_DEVICE_CLASS {
                 let class_bytes: Vec<u8> = wide(USB_DEVICE_CLASS_TEXT).iter().flat_map(|c| c.to_le_bytes()).collect();

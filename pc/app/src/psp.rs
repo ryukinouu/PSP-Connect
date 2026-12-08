@@ -8,7 +8,7 @@ use pspconnect_link::frame::{self, HelloReply};
 
 use crate::console::ask_yes_no;
 use crate::driver;
-use crate::usb::{self, UsbLink, PID_PLAIN, PID_WCID, PSP_VID};
+use crate::usb::{self, UsbLink, PID_PLAIN, PID_SHARED, PID_WCID, PSP_VID};
 
 /// How long a connected device may stay without a driver before we offer to install one.
 /// Windows needs a few seconds to load WinUSB by itself in WCID mode.
@@ -36,14 +36,28 @@ pub fn find() -> Option<Seen> {
 }
 
 pub fn mode_name(pid: u16) -> &'static str {
-    if pid == PID_WCID { "auto-driver" } else { "normal" }
+    match pid {
+        PID_WCID => "auto-driver",
+        PID_SHARED => "shared with PSP-Projector",
+        _ => "normal",
+    }
+}
+
+/// WinUSB for the device with product `pid`: for the device shared with PSP-Projector, for both
+/// of its interfaces. Must run as administrator.
+fn install_for(pid: u16) -> Result<String> {
+    if pid == PID_SHARED {
+        driver::install_winusb_shared(PSP_VID, pid)
+    } else {
+        driver::install_winusb(PSP_VID, pid)
+    }
 }
 
 /// Elevated helper mode: `--install-driver <pid hex> <result file>`.
 pub fn helper_main(args: &[String]) -> i32 {
     let pid = args.get(2).and_then(|s| u16::from_str_radix(s, 16).ok()).unwrap_or(PID_PLAIN);
     let result_path = args.get(3).cloned();
-    let (code, msg) = match driver::install_winusb(PSP_VID, pid) {
+    let (code, msg) = match install_for(pid) {
         Ok(desc) => (0, format!("OK: {desc}")),
         Err(e) => (1, format!("FAILED: {e:#}")),
     };
@@ -83,7 +97,7 @@ pub const MANUAL_DRIVER_SETUP: &str = "Device Manager > the PSP device > Update 
 /// permission once, unless this program already has it. Returns the setup's report.
 pub fn setup_winusb(pid: u16) -> Result<String> {
     if driver::is_admin() {
-        driver::install_winusb(PSP_VID, pid).map(|d| format!("OK: {d}"))
+        install_for(pid).map(|d| format!("OK: {d}"))
     } else {
         let result_file = std::env::temp_dir().join(format!("pspconnect-driver-{}.txt", std::process::id()));
         let args = format!("--install-driver {:04x} \"{}\"", pid, result_file.display());

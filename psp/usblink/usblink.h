@@ -22,10 +22,26 @@ extern "C" {
 /* Experiment: answer Microsoft OS descriptor queries so Windows binds WinUSB by itself. */
 #define USBLINK_PID_WCID       0xC0DF
 
+/*
+ * Shared with PSP-Projector: when another plugin's USB function is already up,
+ * usblink adds its own interface next to it and the PSP shows up as one
+ * composite device with this product ID; each PC app opens its own interface.
+ */
+#define USBLINK_PID_SHARED     0xC0E0
+#define USBLINK_PID_PROJECTOR  0x01C9
+#define USBLINK_PROJECTOR_MODULE "PSPProjector"
+
 #define USBLINK_MODE_PLAIN     0
 #define USBLINK_MODE_WCID      1
 
 #define USBLINK_CTRL_LOG_SIZE  16
+#define USBLINK_STEP_LOG_SIZE  16
+
+/* One USB call made while starting or stopping, and what it returned. */
+typedef struct UsbLinkStep {
+	char what[12];
+	int ret;
+} UsbLinkStep;
 
 /* One USB control request seen by our driver's recvctl callback. */
 typedef struct UsbLinkCtrlEntry {
@@ -77,6 +93,13 @@ typedef struct UsbLinkStatus {
 	unsigned int ch_dropped;    /* stream bytes the PC sent beyond the window (protocol error) */
 	int auto_start;             /* started with "auto" by the game plugin */
 	unsigned int start_attempts;
+	/* v3: sharing the USB port */
+	int shared;                 /* joined another plugin's USB function (PSP-Projector) */
+	int interface_number;       /* what the bus driver gave our interface (-1 before attach) */
+	int interface_raw[3];       /* the bus driver's UsbInterface for us, as it was at attach */
+	int waited_ms;              /* auto start: time spent waiting for PSP-Projector's USB */
+	unsigned int step_count;
+	UsbLinkStep steps[USBLINK_STEP_LOG_SIZE]; /* the first USBLINK_STEP_LOG_SIZE steps */
 } UsbLinkStatus;
 
 /* usblinkSockState bits */

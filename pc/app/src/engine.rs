@@ -1,11 +1,12 @@
-//! The app's logic without a display, for the window: runs the game server, watches for the
-//! PSP, sets up its memory stick and USB driver when the user asks, and relays the PSP's
-//! connections. The window reads [`Status`] and sends [`Command`]s; the `notify` callback
-//! given to [`Engine::start`] says that something changed.
+//! The app's logic without a display, for the window: runs the game server (and hosts or joins
+//! friends' games, see [`crate::net`]), watches for the PSP, sets up its memory stick and USB
+//! driver when the user asks, and relays the PSP's connections. The window reads [`Status`]
+//! and sends [`Command`]s; the `notify` callback given to [`Engine::start`] says that
+//! something changed.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -17,9 +18,10 @@ use nusb::DeviceInfo;
 
 use crate::console::say;
 use crate::driver::local_time;
+use crate::net::{self, Mode, Net, NetStatus, Problem};
 use crate::psp::{self, Seen, DRIVER_GRACE};
 use crate::relay::Relay;
-use crate::server::{Bundled, Target, LOBBY_PORT, RELAY_PORT, STATUS_PORT};
+use crate::server::{route_resolver, Route, LOBBY_PORT, RELAY_PORT};
 use crate::setup::{self, AppStatus, PluginState, PspDrive};
 use crate::usb::{self, UsbLink};
 
@@ -39,6 +41,9 @@ pub struct Memstick {
     pub conflicts: Vec<String>,
     /// USB plugins that PSP-Connect turned off and [`Command::GiveUsbBack`] turns back on.
     pub restorable: Vec<String>,
+    /// Plugins an earlier PSP-Connect turned off that work next to it now (PSP-Projector):
+    /// setting up the PSP turns them back on.
+    pub rejoin: Vec<String>,
 }
 
 impl Memstick {
@@ -60,12 +65,17 @@ impl Memstick {
             plugin: setup::plugin_state(drive),
             conflicts,
             restorable: setup::usb_plugins_to_restore(drive),
+            rejoin: setup::shared_plugins_to_restore(drive),
         }
     }
 
     /// Nothing left to do on the memory stick.
     pub fn ready(&self) -> bool {
-        self.embedded && self.files == AppStatus::UpToDate && self.plugin == PluginState::Enabled && self.conflicts.is_empty()
+        self.embedded
+            && self.files == AppStatus::UpToDate
+            && self.plugin == PluginState::Enabled
+            && self.conflicts.is_empty()
+            && self.rejoin.is_empty()
     }
 
     fn drive(&self) -> PspDrive {
@@ -94,8 +104,9 @@ pub struct Session {
 pub enum Phase {
     /// Starting the game server.
     Starting,
-    /// The game server could not start, or stopped. [`Command::RetryServer`] tries again.
-    ServerProblem(String),
+    /// The game server could not start or stopped, hosting or joining failed. [`Command::Retry`]
+    /// tries again.
+    Problem(Problem),
     /// No PSP running PSP-Connect. `usb_mode`: a PSP is connected in USB Connection mode,
     /// but its memory stick has not shown up as a drive (yet).
     Waiting { usb_mode: bool },
@@ -131,12 +142,15 @@ pub struct Game {
 #[derive(Debug, Clone)]
 pub struct Status {
     pub phase: Phase,
+    pub mode: Mode,
+    /// Hosting or joining, as it is now.
+    pub net: NetStatus,
     /// Where the game server is ("this PC", or a host name).
     pub server: String,
     /// The game server's status web page, if it has one this app knows of.
     pub status_page: Option<String>,
     pub server_log: Option<PathBuf>,
-    /// Who is playing on the server (the bundled server only).
+    /// Who is playing on the server (the bundled server, or the host's).
     pub games: Vec<Game>,
     /// The last thing that went wrong, until the PSP connects again.
     pub notice: Option<String>,
@@ -152,8 +166,12 @@ pub enum Command {
     GiveUsbBack,
     /// Set up WinUSB for the PSP (Windows asks for permission).
     InstallDriver,
-    /// Start the game server again after a problem.
-    RetryServer,
+    /// Try again after a problem.
+    Retry,
+    /// Play on this PC only, host, or join (kept for the next start).
+    SetMode(Mode),
+    /// A new join code while hosting: the old one stops working.
+    NewCode,
     Quit,
 }
 
@@ -166,11 +184,14 @@ pub struct Engine {
 impl Engine {
     /// Starts the work in its own thread. `notify` is called (from that thread) whenever the
     /// status changes.
-    pub fn start(target: Target, notify: Box<dyn Fn() + Send>) -> Engine {
+    pub fn start(mode: Mode, notify: Box<dyn Fn() + Send>) -> Engine {
+        let net = Net::new(mode.clone());
         let shared = Arc::new(Mutex::new(Status {
             phase: Phase::Starting,
-            server: target.describe(),
-            status_page: matches!(target, Target::Local).then(|| format!("http://127.0.0.1:{STATUS_PORT}/")),
+            mode,
+            net: net.status(),
+            server: net.describe(),
+            status_page: None,
             server_log: None,
             games: Vec::new(),
             notice: None,
@@ -178,15 +199,17 @@ impl Engine {
         }));
         let (tx, rx) = mpsc::channel();
         let worker = Worker {
-            target,
+            net,
+            route: Route::default(),
+            route_key: None,
+            route_failed: None,
             shared: shared.clone(),
             notify,
             commands: rx,
-            server: None,
-            server_problem: None,
             driverless_since: None,
             memstick: None,
             rooms_checked: None,
+            rooms_fetch: None,
             players: None,
             quit: false,
         };
@@ -222,17 +245,24 @@ impl Engine {
     }
 }
 
+/// A look at the status page under way: where, and what it found once done.
+type RoomsFetch = (SocketAddr, Arc<Mutex<Option<Result<Vec<Game>>>>>);
+
 struct Worker {
-    target: Target,
+    net: Net,
+    /// Where the PSP's connections go (the relay reads it for each new connection).
+    route: Route,
+    /// What the route was made from, and when making it last failed.
+    route_key: Option<String>,
+    route_failed: Option<Instant>,
     shared: Arc<Mutex<Status>>,
     notify: Box<dyn Fn() + Send>,
     commands: Receiver<Command>,
-    server: Option<Bundled>,
-    server_problem: Option<String>,
     driverless_since: Option<Instant>,
     /// The memory stick as last read, and when.
     memstick: Option<(Memstick, Instant)>,
     rooms_checked: Option<Instant>,
+    rooms_fetch: Option<RoomsFetch>,
     /// Players (game, name) at the last look, for "joined" and "left" messages (None: not known).
     players: Option<BTreeSet<(String, String)>>,
     quit: bool,
@@ -241,6 +271,7 @@ struct Worker {
 const TICK: Duration = Duration::from_millis(300);
 const MEMSTICK_RECHECK: Duration = Duration::from_secs(2);
 const ROOMS_RECHECK: Duration = Duration::from_secs(2);
+const ROUTE_RETRY: Duration = Duration::from_secs(5);
 
 fn kb(bytes: u64) -> String {
     format!("{} KB", bytes.div_ceil(1024))
@@ -248,19 +279,18 @@ fn kb(bytes: u64) -> String {
 
 impl Worker {
     fn run(mut self) {
-        say(&format!("{}  PSP-Connect {} started; game server: {}", local_time(), env!("CARGO_PKG_VERSION"), self.target.describe()));
+        say(&format!("{}  PSP-Connect {} started; game server: {}", local_time(), env!("CARGO_PKG_VERSION"), self.net.describe()));
         while !self.quit {
-            if self.server_ok() {
+            if self.net_ok() {
                 self.poll_rooms();
                 self.look_for_psp();
-            } else if let Some(p) = self.server_problem.clone() {
-                self.set_phase(Phase::ServerProblem(p));
             }
             if !self.quit {
                 self.wait(TICK);
             }
         }
-        self.server = None;
+        // Stops the game server and hosting, and closes the router's port.
+        drop(self.net);
         say(&format!("{}  PSP-Connect closed.", local_time()));
     }
 
@@ -325,7 +355,19 @@ impl Worker {
     fn command(&mut self, c: Command) {
         match c {
             Command::Quit => self.quit = true,
-            Command::RetryServer => self.server_problem = None,
+            Command::Retry => self.net.retry(),
+            Command::SetMode(mode) => {
+                if &mode != self.net.mode() {
+                    say(&format!("{}  Mode: {}", local_time(), describe_mode(&mode)));
+                    if let Err(e) = net::save_mode(&mode) {
+                        say(&format!("  could not save the settings: {e}"));
+                    }
+                    self.net.set_mode(mode);
+                    self.route_failed = None;
+                    self.set_notice(None);
+                }
+            }
+            Command::NewCode => self.net.new_code(),
             Command::SetUpPsp => {
                 if let Phase::MemoryStick(m) = self.phase() {
                     self.set_up_psp(&m);
@@ -344,65 +386,111 @@ impl Worker {
         }
     }
 
-    // ---- game server ---------------------------------------------------------------
+    // ---- game server, hosting and joining ----------------------------------------------
 
-    /// Whether the game server is up, starting it if needed (and not failed).
-    fn server_ok(&mut self) -> bool {
-        if !matches!(self.target, Target::Local) {
-            return true;
+    /// Whether the mode's game server (or tunnel) is up, starting what it needs.
+    fn net_ok(&mut self) -> bool {
+        let ok = self.net.ensure();
+        let (log, toasts) = self.net.take_news();
+        for l in log {
+            say(&format!("{}  {l}", local_time()));
         }
-        if let Some(server) = self.server.as_mut() {
-            match server.exited() {
-                None => return true,
-                Some(e) => {
-                    say(&format!("{}  {e}", local_time()));
-                    self.server = None;
-                    self.server_problem = Some(e);
-                    self.players = None;
-                    self.update(|s| {
-                        s.games.clear();
-                        true
-                    });
-                    return false;
+        for t in toasts {
+            self.toast(t);
+        }
+        if let Some(fresh) = self.net.take_restart() {
+            self.players = if fresh { Some(BTreeSet::new()) } else { None };
+            self.rooms_fetch = None;
+            self.rooms_checked = None;
+        }
+        self.refresh_route();
+        let mode = self.net.mode().clone();
+        let net = self.net.status();
+        let server = self.net.describe();
+        let page = self.net.status_addr().map(|a| format!("http://{a}/"));
+        if page.is_none() {
+            self.players = None;
+        }
+        let log = self.net.server_log();
+        self.update(|s| {
+            let mut changed = false;
+            if s.mode != mode {
+                s.mode = mode;
+                changed = true;
+            }
+            if s.net != net {
+                s.net = net;
+                changed = true;
+            }
+            if s.server != server || s.status_page != page || s.server_log != log {
+                if page.is_none() {
+                    s.games.clear();
                 }
+                (s.server, s.status_page, s.server_log) = (server, page, log);
+                changed = true;
+            }
+            changed
+        });
+        if !ok {
+            if let Some(p) = self.net.problem() {
+                self.set_phase(Phase::Problem(p.clone()));
             }
         }
-        if self.server_problem.is_some() {
-            return false;
-        }
-        self.set_phase(Phase::Starting);
-        match Bundled::start() {
-            Ok(b) => {
-                say(&format!("{}  Game server running on this PC; its log: {}", local_time(), b.log_path().display()));
-                let log = b.log_path().clone();
-                self.update(|s| {
-                    s.server_log = Some(log);
-                    true
-                });
-                self.server = Some(b);
-                // A new server has no one on it: everyone it lists later has joined.
-                self.players = Some(BTreeSet::new());
-                true
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                say(&format!("{}  The game server did not start: {e}", local_time()));
-                self.server_problem = Some(e);
-                false
-            }
-        }
+        ok
     }
 
-    /// Who is playing, from the bundled server's status page; toasts for players who come and go.
-    fn poll_rooms(&mut self) {
-        if !matches!(self.target, Target::Local) || self.server.is_none() {
+    /// Points the PSP's connections at the mode's game server.
+    fn refresh_route(&mut self) {
+        let target = self.net.target();
+        let key = target.as_ref().map(|t| format!("{t:?}"));
+        if key == self.route_key {
             return;
         }
+        if self.route_failed.is_some_and(|t| t.elapsed() < ROUTE_RETRY) {
+            return;
+        }
+        let addrs = match &target {
+            None => None,
+            Some(t) => match t.addrs() {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    self.route_failed = Some(Instant::now());
+                    self.set_notice(Some(format!("The game server was not found: {e:#}")));
+                    *self.route.lock().unwrap() = None;
+                    return;
+                }
+            },
+        };
+        self.route_failed = None;
+        self.route_key = key;
+        *self.route.lock().unwrap() = addrs;
+    }
+
+    /// Who is playing, from the game server's status page (looked at in the background, as
+    /// the host's is across the internet); toasts for players who come and go.
+    fn poll_rooms(&mut self) {
+        if let Some((addr, slot)) = &self.rooms_fetch {
+            let Some(result) = slot.lock().unwrap().take() else { return };
+            let addr = *addr;
+            self.rooms_fetch = None;
+            if let (Ok(games), true) = (result, self.net.status_addr() == Some(addr)) {
+                self.show_games(games);
+            }
+        }
+        let Some(addr) = self.net.status_addr() else { return };
         if self.rooms_checked.is_some_and(|t| t.elapsed() < ROOMS_RECHECK) {
             return;
         }
         self.rooms_checked = Some(Instant::now());
-        let Ok(games) = fetch_games(STATUS_PORT) else { return };
+        let slot = Arc::new(Mutex::new(None));
+        self.rooms_fetch = Some((addr, slot.clone()));
+        thread::spawn(move || {
+            let result = fetch_games(addr);
+            *slot.lock().unwrap() = Some(result);
+        });
+    }
+
+    fn show_games(&mut self, games: Vec<Game>) {
         let now: BTreeSet<(String, String)> = games
             .iter()
             .flat_map(|g| g.rooms.iter().flat_map(move |r| r.players.iter().map(move |p| (g.name.clone(), p.clone()))))
@@ -505,6 +593,11 @@ impl Worker {
                 Err(e) => problems.push(format!("turning off {}: {e}", setup::plugin_file_name(&c.line.path))),
             }
         }
+        match setup::restore_shared_plugins(&drive) {
+            Ok(names) if !names.is_empty() => say(&format!("  turned back on (shares the USB port): {}", names.join(", "))),
+            Ok(_) => {}
+            Err(e) => problems.push(format!("turning {} back on: {e}", m.rejoin.join(", "))),
+        }
         self.read_memstick();
         if problems.is_empty() {
             self.set_notice(None);
@@ -569,7 +662,7 @@ impl Worker {
         let started = (|| -> Result<_> {
             let mut link = UsbLink::open(info)?;
             let hello = psp::hello(&mut link)?;
-            let relay = Relay::start(link, self.target.resolver()?)?;
+            let relay = Relay::start(link, route_resolver(self.route.clone()))?;
             Ok((hello, relay))
         })();
         let (hello, relay) = match started {
@@ -600,13 +693,8 @@ impl Worker {
         let mut shown = None;
         while !relay.link_down() && !self.quit {
             self.wait(Duration::from_millis(250));
-            if let Some(server) = self.server.as_mut() {
-                if let Some(e) = server.exited() {
-                    say(&format!("{}  {e}", local_time()));
-                    self.server = None;
-                    self.server_problem = Some(e);
-                    break;
-                }
+            if self.quit || !self.net_ok() {
+                break;
             }
             let st = relay.stats();
             s.lobby = st.open.get(&LOBBY_PORT).copied().unwrap_or(0) > 0;
@@ -635,14 +723,25 @@ impl Worker {
     }
 }
 
+/// The mode, for the log.
+fn describe_mode(m: &Mode) -> String {
+    match m {
+        Mode::Local => "play on this PC only".into(),
+        Mode::Host { upnp: true } => "host friends (UPnP allowed)".into(),
+        Mode::Host { upnp: false } => "host friends (UPnP not allowed)".into(),
+        Mode::Join(code) => format!("join with code {code}"),
+        Mode::Remote(h) => format!("game server {h}"),
+    }
+}
+
 // ---- the server's status page -----------------------------------------------------------
 
-/// Who is playing on the server on this PC, from its status page (`/data.json`).
-pub fn fetch_games(port: u16) -> Result<Vec<Game>> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
-    s.set_read_timeout(Some(Duration::from_secs(1)))?;
-    s.set_write_timeout(Some(Duration::from_secs(1)))?;
+/// Who is playing on a game server, from its status page (`/data.json`) at `addr` on this PC
+/// (the bundled server's, or the host's through the tunnel).
+pub fn fetch_games(addr: SocketAddr) -> Result<Vec<Game>> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    s.set_read_timeout(Some(Duration::from_secs(4)))?;
+    s.set_write_timeout(Some(Duration::from_secs(4)))?;
     s.write_all(b"GET /data.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
     let mut reply = Vec::new();
     s.read_to_end(&mut reply)?;

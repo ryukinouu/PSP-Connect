@@ -11,10 +11,19 @@ use pspconnect_link::frame::{self, Decoder, Frame};
 pub const PSP_VID: u16 = 0x054C;
 pub const PID_PLAIN: u16 = 0xC0DE;
 pub const PID_WCID: u16 = 0xC0DF;
+/// Shared with PSP-Projector: one composite device, PSP-Projector's interface and ours. The PSP
+/// switches to it when PSP-Projector's plugin had USB up first.
+pub const PID_SHARED: u16 = 0xC0E0;
+/// Every product ID usblink uses.
+pub const PIDS_LINK: [u16; 3] = [PID_PLAIN, PID_WCID, PID_SHARED];
+/// Our interface: vendor class, subclass 0, protocol 0 (PSP-Projector's is FF/01/FF).
+const LINK_CLASS: (u8, u8, u8) = (0xFF, 0x00, 0x00);
 /// The PSP in the XMB's "USB Connection" (memory stick) mode: "PSP Type A".
 /// 0x02D2 was seen on a PSP-3000; 0x01C8 is the older ID.
 pub const PIDS_PSP_MASS_STORAGE: [u16; 2] = [0x02D2, 0x01C8];
 
+/// Endpoints when the PSP is ours alone; next to PSP-Projector the bus driver numbers them, so
+/// they are read from the descriptors.
 const EP_OUT: u8 = 0x02;
 const EP_IN: u8 = 0x81;
 const IN_TRANSFER_SIZE: usize = 16384;
@@ -32,9 +41,15 @@ pub struct UsbLink {
 impl UsbLink {
     pub fn open(info: &DeviceInfo) -> Result<Self> {
         let device = info.open().wait().context("opening the USB device")?;
-        let iface = device.claim_interface(0).wait().context("claiming interface 0")?;
-        let ep_out = iface.endpoint::<Bulk, Out>(EP_OUT).context("opening bulk OUT endpoint 0x02")?;
-        let mut ep_in = iface.endpoint::<Bulk, In>(EP_IN).context("opening bulk IN endpoint 0x81")?;
+        let number = link_interface(info);
+        let (ep_in_addr, ep_out_addr) = link_endpoints(&device, number).unwrap_or((EP_IN, EP_OUT));
+        let iface = device.claim_interface(number).wait().with_context(|| format!("claiming interface {number}"))?;
+        let ep_out = iface
+            .endpoint::<Bulk, Out>(ep_out_addr)
+            .with_context(|| format!("opening bulk OUT endpoint {ep_out_addr:#04x}"))?;
+        let mut ep_in = iface
+            .endpoint::<Bulk, In>(ep_in_addr)
+            .with_context(|| format!("opening bulk IN endpoint {ep_in_addr:#04x}"))?;
         for _ in 0..IN_TRANSFERS {
             let buf = ep_in.allocate(IN_TRANSFER_SIZE);
             ep_in.submit(buf);
@@ -177,9 +192,28 @@ impl UsbWriter {
 }
 
 pub fn find_psp(devices: &[DeviceInfo]) -> Option<&DeviceInfo> {
-    devices
-        .iter()
-        .find(|d| d.vendor_id() == PSP_VID && (d.product_id() == PID_PLAIN || d.product_id() == PID_WCID))
+    devices.iter().find(|d| d.vendor_id() == PSP_VID && PIDS_LINK.contains(&d.product_id()))
+}
+
+/// The number of our interface: 0 when the PSP is ours alone, found by its class next to
+/// PSP-Projector's.
+pub fn link_interface(info: &DeviceInfo) -> u8 {
+    info.interfaces()
+        .find(|i| (i.class(), i.subclass(), i.protocol()) == LINK_CLASS)
+        .map(|i| i.interface_number())
+        .unwrap_or(0)
+}
+
+/// Our interface's bulk IN and OUT endpoint addresses, from the device's descriptors.
+fn link_endpoints(device: &nusb::Device, number: u8) -> Option<(u8, u8)> {
+    use nusb::descriptors::TransferType;
+    use nusb::transfer::Direction;
+    let config = device.active_configuration().ok()?;
+    let alt = config.interface_alt_settings().find(|a| a.interface_number() == number && a.alternate_setting() == 0)?;
+    let bulk = |dir: Direction| {
+        alt.endpoints().find(|e| e.transfer_type() == TransferType::Bulk && e.direction() == dir).map(|e| e.address())
+    };
+    Some((bulk(Direction::In)?, bulk(Direction::Out)?))
 }
 
 pub fn psp_in_mass_storage_mode(devices: &[DeviceInfo]) -> bool {
@@ -202,6 +236,10 @@ pub fn driver_name(info: &DeviceInfo) -> Option<String> {
 pub fn has_winusb(info: &DeviceInfo) -> bool {
     #[cfg(windows)]
     {
+        if info.product_id() == PID_SHARED {
+            // A composite device: Windows' own driver for the whole, WinUSB for our interface.
+            return crate::driver::interface_ready(PSP_VID, PID_SHARED, link_interface(info));
+        }
         driver_name(info).map(|d| d.eq_ignore_ascii_case("winusb")).unwrap_or(false)
     }
     #[cfg(not(windows))]

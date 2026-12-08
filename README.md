@@ -4,8 +4,9 @@ Play PSP games' ad-hoc multiplayer over the internet, directly between players, 
 Each PSP connects to its owner's PC by USB; the PSP-Connect PC app does the networking. Built on
 [aemu](https://github.com/Kethen/aemu) (relay mode) for ARK-4. Part of Raven Suite.
 
-Status: Phase 3 done: the app window works with a PSP-3000 playing BlazBlue CS2 over USB against PPSSPP
-on the same PC. Next: PC to PC over the internet.
+Status: Phase 4 built: one PC hosts, friends join over the internet with a join code (QUIC, router
+support with UPnP). Tested on one PC; next: the test with a friend's PC.
+Runs next to PSP-Projector (0.3.0 or newer): both share the PSP's USB port.
 
 ## Build
 
@@ -16,7 +17,8 @@ Requires Docker Desktop only.
 ```
 
 `out\PC\PSP-Connect.exe` is the app: one file, with the game server and the PSP files built in.
-`pspconnect.exe` is the same in a console window, kept for testing.
+`pspconnect.exe` is the same in a console window, kept for testing (`--host`, `--join CODE`,
+`--check-router`).
 
 ## License
 

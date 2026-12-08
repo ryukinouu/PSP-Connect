@@ -13,6 +13,7 @@
 #include <pspkernel.h>
 #include <pspsdk.h>
 #include <pspusb.h>
+#include <psploadcore.h>
 #include <string.h>
 
 #include "internal.h"
@@ -48,6 +49,25 @@ static int g_rx_busy = 0;
 static int g_tx_busy = 0;
 
 static const char BUILD_ID[] = "usblink " __DATE__ " " __TIME__;
+
+/* Disconnected time when the PSP connects again with another set of interfaces. */
+#define REENUMERATE_US    300000
+/* How long the auto start waits for PSP-Projector to bring USB up. */
+#define PROJECTOR_WAIT_MS 20000
+/* How long it waits for PSP-Projector's plugin to be loaded at all. */
+#define PROJECTOR_GRACE_MS 1500
+
+/* Records a USB call made while starting or stopping (shown by the test app and the PC app). */
+static void step(const char *what, int ret)
+{
+	if (g_st.step_count < USBLINK_STEP_LOG_SIZE) {
+		UsbLinkStep *s = &g_st.steps[g_st.step_count];
+		strncpy(s->what, what, sizeof(s->what) - 1);
+		s->what[sizeof(s->what) - 1] = '\0';
+		s->ret = ret;
+	}
+	g_st.step_count++;
+}
 
 void note_error(const char *where, int code)
 {
@@ -390,16 +410,57 @@ static void stop_thread(void)
 
 static void stop_usb(void)
 {
+	int was_shared = g_st.shared && g_started;
 	if (g_started) {
-		sceUsbDeactivate(g_st.pid);
+		step("deact", sceUsbDeactivate(g_st.pid));
 		g_started = 0;
 		g_st.started = 0;
 	}
-	sceUsbStop(USBLINK_DRIVER_NAME, 0, 0);
+	step("stop", sceUsbStop(USBLINK_DRIVER_NAME, 0, 0));
 	if (g_bus_started) {
 		sceUsbStop(PSP_USBBUS_DRIVERNAME, 0, 0);
 		g_bus_started = 0;
 	}
+	if (was_shared) {
+		/* PSP-Projector's function is still started: give it back its own device. */
+		sceKernelDelayThread(REENUMERATE_US);
+		step("act(ppj)", sceUsbActivate(USBLINK_PID_PROJECTOR));
+	}
+}
+
+/*
+ * Another plugin's USB function (PSP-Projector's) is up: start ours next to it
+ * and connect again under the shared product ID, so the PC sees one device with
+ * both interfaces. PSP-Projector notices a disconnect and carries on.
+ */
+static int join_usb(void)
+{
+	int ret = sceUsbStart(USBLINK_DRIVER_NAME, 0, 0);
+	step("drv", ret);
+	if (ret < 0) {
+		/* The bus may refuse a new function while connected: disconnect first. */
+		step("deact(ppj)", sceUsbDeactivate(USBLINK_PID_PROJECTOR));
+		ret = sceUsbStart(USBLINK_DRIVER_NAME, 0, 0);
+		step("drv", ret);
+		if (ret < 0) {
+			note_error("UsbStart(drv,shared)", ret);
+			step("act(ppj)", sceUsbActivate(USBLINK_PID_PROJECTOR));
+			return ret;
+		}
+	} else {
+		step("deact(ppj)", sceUsbDeactivate(USBLINK_PID_PROJECTOR));
+	}
+	/* Long enough for the PC to see the device leave before it comes back. */
+	sceKernelDelayThread(REENUMERATE_US);
+	ret = sceUsbActivate(USBLINK_PID_SHARED);
+	step("act", ret);
+	if (ret < 0) {
+		note_error("UsbActivate(shared)", ret);
+		step("stop", sceUsbStop(USBLINK_DRIVER_NAME, 0, 0));
+		step("act(ppj)", sceUsbActivate(USBLINK_PID_PROJECTOR));
+		return ret;
+	}
+	return 0;
 }
 
 /*
@@ -423,16 +484,28 @@ static int link_start(int mode, unsigned int bcd_device)
 
 	unsigned int attempts = g_st.start_attempts;
 	int auto_start = g_st.auto_start;
+	int waited_ms = g_st.waited_ms;
 	memset(&g_st, 0, sizeof(g_st));
 	g_st.auto_start = auto_start;
+	g_st.waited_ms = waited_ms;
 	g_st.size = sizeof(g_st);
 	g_st.version = USBLINK_PROTO_VERSION;
 	g_st.mode = mode;
-	g_st.pid = mode == USBLINK_MODE_WCID ? USBLINK_PID_WCID : USBLINK_PID_PLAIN;
 	g_st.bcd_device = bcd_device;
 	g_st.start_attempts = attempts + 1;
+	g_st.interface_number = -1;
 
-	drv_configure(mode, bcd_device);
+	/* Someone else's USB function is up (PSP-Projector, normally): share the port. */
+	int state = sceUsbGetState();
+	step("state", state);
+	g_st.shared = (state & PSP_USB_ACTIVATED) != 0;
+	if (g_st.shared) {
+		g_st.pid = USBLINK_PID_SHARED;
+	} else {
+		g_st.pid = mode == USBLINK_MODE_WCID ? USBLINK_PID_WCID : USBLINK_PID_PLAIN;
+	}
+
+	drv_configure(mode, bcd_device, g_st.shared);
 	sceKernelClearEventFlag(g_ev, 0);
 	g_stop = 0;
 
@@ -446,13 +519,29 @@ static int link_start(int mode, unsigned int bcd_device)
 	sceKernelStartThread(g_thid, 0, NULL);
 
 	int ret = sceUsbStart(PSP_USBBUS_DRIVERNAME, 0, 0);
+	step("bus", ret);
 	if (ret >= 0) {
 		g_bus_started = 1;
 	} else {
 		/* Already started by someone else (for example USB charging) is fine. */
 		note_error("UsbStart(bus)", ret);
 	}
+	if (g_st.shared) {
+		ret = join_usb();
+		if (ret < 0) {
+			stop_thread();
+			if (g_bus_started) {
+				sceUsbStop(PSP_USBBUS_DRIVERNAME, 0, 0);
+				g_bus_started = 0;
+			}
+			return ret;
+		}
+		g_started = 1;
+		g_st.started = 1;
+		return 0;
+	}
 	ret = sceUsbStart(USBLINK_DRIVER_NAME, 0, 0);
+	step("drv", ret);
 	if (ret < 0) {
 		note_error("UsbStart(drv)", ret);
 		stop_thread();
@@ -460,6 +549,7 @@ static int link_start(int mode, unsigned int bcd_device)
 		return ret;
 	}
 	ret = sceUsbActivate(g_st.pid);
+	step("act", ret);
 	if (ret < 0) {
 		note_error("UsbActivate", ret);
 		stop_thread();
@@ -487,6 +577,25 @@ static int link_stop(void)
 static int auto_thread(SceSize args, void *argp)
 {
 	SceUInt delay = 250000;
+	/*
+	 * PSP-Projector only starts its USB function on a bus nobody else has
+	 * started, and never tries to share. If it is loaded, let it go first and
+	 * join it (see link_start); it brings USB up as soon as the game loads.
+	 */
+	int waited = 0;
+	while (!g_auto_stop && waited < PROJECTOR_WAIT_MS) {
+		int loaded = sceKernelFindModuleByName(USBLINK_PROJECTOR_MODULE) != NULL;
+		/* Not loaded after a moment (it may come after us in PLUGINS.TXT): not installed. */
+		if (!loaded && waited >= PROJECTOR_GRACE_MS) {
+			break;
+		}
+		if (loaded && (sceUsbGetState() & PSP_USB_ACTIVATED)) {
+			break;
+		}
+		sceKernelDelayThread(250000);
+		waited += 250;
+		g_st.waited_ms = waited;
+	}
 	while (!g_auto_stop) {
 		if (link_start(USBLINK_MODE_WCID, 0x0100) == 0) {
 			break;

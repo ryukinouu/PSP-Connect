@@ -1,6 +1,7 @@
 //! What the window says in each state: text only, so it is the same everywhere and testable.
 
 use pspconnect::engine::{Memstick, Phase, Session, Status};
+use pspconnect::net::{Mode, NetStatus};
 use pspconnect::setup::{AppStatus, PluginState};
 
 /// What the blue button does.
@@ -8,7 +9,9 @@ use pspconnect::setup::{AppStatus, PluginState};
 pub enum Action {
     SetUpPsp,
     InstallDriver,
-    RetryServer,
+    Retry,
+    /// Asks for a join code.
+    EnterCode,
 }
 
 /// A status screen: title, explanation, and at most one action.
@@ -58,7 +61,7 @@ const SEP: &str = "   \u{00B7}   ";
 pub fn bar_text(st: &Status) -> String {
     match &st.phase {
         Phase::Starting => "Starting".into(),
-        Phase::ServerProblem(_) => "Game server stopped".into(),
+        Phase::Problem(p) => p.title.clone(),
         Phase::Waiting { usb_mode: false } => "No PSP".into(),
         Phase::Waiting { usb_mode: true } | Phase::MemoryStick(_) => "PSP in USB mode".into(),
         Phase::DriverLoading => "PSP found".into(),
@@ -111,6 +114,8 @@ fn memstick_card(m: &Memstick) -> Card {
         "PSP-Connect on this PSP needs updating"
     } else if m.plugin != PluginState::Enabled {
         "PSP-Connect's plugin is switched off"
+    } else if m.conflicts.is_empty() {
+        "PSP-Connect works next to PSP-Projector now"
     } else {
         "Another plugin is using the PSP's USB port"
     };
@@ -134,6 +139,12 @@ fn memstick_card(m: &Memstick) -> Card {
             if m.conflicts.len() == 1 { "it" } else { "them" },
         ));
     }
+    if !m.rejoin.is_empty() {
+        steps.push(format!(
+            "Switches {} back on: both can use the USB port at the same time now",
+            m.rejoin.join(", ")
+        ));
+    }
     let mut body: String = steps.iter().map(|s| format!("\u{2022} {s}\n")).collect();
     body += "\nPLUGINS.TXT is backed up first.";
     if !m.ark4 {
@@ -150,12 +161,16 @@ fn memstick_card(m: &Memstick) -> Card {
 /// The status screen, or None while connected (the window shows the players instead).
 pub fn card(st: &Status) -> Option<Card> {
     Some(match &st.phase {
-        Phase::Starting => Card::new("Starting the game server\u{2026}", ""),
-        Phase::ServerProblem(e) => Card::new(
-            "The game server is not running",
-            &format!("{}\nDetails are in the log (right-click \u{2192} Open log folder).", first_sentence(e)),
+        Phase::Starting => Card::new(
+            if st.mode == Mode::Local || matches!(st.mode, Mode::Host { .. }) { "Starting the game server\u{2026}" } else { "Starting\u{2026}" },
+            "",
+        ),
+        Phase::Problem(p) if p.needs_new_code => Card::new(&p.title, &first_sentence(&p.detail)).with("Enter a code", Action::EnterCode),
+        Phase::Problem(p) => Card::new(
+            &p.title,
+            &format!("{}\nDetails are in the log (right-click \u{2192} Open log folder).", first_sentence(&p.detail)),
         )
-        .with("Try again", Action::RetryServer),
+        .with("Try again", Action::Retry),
         Phase::Waiting { usb_mode: false } => Card::new(
             "Waiting for your PSP",
             "Connect the PSP to this PC with a USB cable and start a UMD or ISO game.\n\
@@ -193,6 +208,60 @@ pub fn connected_text(s: &Session) -> (String, String) {
         body += &format!("\n{} refused by the game server.", plural(s.refused, "connection was", "connections were"));
     }
     ("PSP connected".into(), body)
+}
+
+/// The panel at the bottom: hosting or joining.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Footer {
+    /// A quiet line.
+    Hint(String),
+    Panel {
+        title: String,
+        /// At the right of the title: friends, or ping.
+        right: String,
+        /// The join code, with a Copy button.
+        code: Option<String>,
+        lines: Vec<String>,
+        warning: Option<String>,
+    },
+}
+
+pub fn footer(st: &Status) -> Footer {
+    match &st.net {
+        NetStatus::Local => Footer::Hint(
+            "Playing on this PC. To play with a friend over the internet, use Host or Join in the menu at the top right."
+                .into(),
+        ),
+        NetStatus::Remote(h) => Footer::Hint(format!("Game server: {h}")),
+        NetStatus::Hosting(h) => {
+            let mut lines = Vec::new();
+            if h.code.is_none() {
+                lines.push("Getting your join code\u{2026}".to_string());
+            } else if h.friends.is_empty() {
+                lines.push("Send this code to your friend. They choose Join a game in PSP-Connect.".into());
+            } else {
+                lines.push(h.friends.iter().map(|(n, ms)| format!("{n}  {ms} ms")).collect::<Vec<_>>().join("      "));
+            }
+            Footer::Panel {
+                title: "Hosting for friends".into(),
+                right: if h.friends.is_empty() { String::new() } else { plural(h.friends.len() as u64, "friend", "friends") + " joined" },
+                code: h.code.clone(),
+                lines,
+                warning: h.warning.clone(),
+            }
+        }
+        NetStatus::Joining(j) => Footer::Panel {
+            title: match &j.host {
+                Some(h) => format!("Joined {h}'s game"),
+                None if j.connecting => "Connecting to the host\u{2026}".into(),
+                None => "Not connected to the host".into(),
+            },
+            right: j.ping.map(|ms| format!("{ms} ms")).unwrap_or_default(),
+            code: None,
+            lines: Vec::new(),
+            warning: j.trouble.as_deref().map(first_sentence),
+        },
+    }
 }
 
 /// One line of the players list.
@@ -237,6 +306,7 @@ pub fn rows(st: &Status) -> Vec<Row> {
 mod tests {
     use super::*;
     use pspconnect::engine::{Game, Room};
+    use pspconnect::net::{Hosting, Joined, Problem};
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -244,6 +314,8 @@ mod tests {
     fn status(phase: Phase) -> Status {
         Status {
             phase,
+            mode: Mode::Local,
+            net: NetStatus::Local,
             server: "this PC".into(),
             status_page: Some("http://127.0.0.1:8888/".into()),
             server_log: None,
@@ -263,6 +335,7 @@ mod tests {
             plugin,
             conflicts: conflicts.iter().map(|s| s.to_string()).collect(),
             restorable: Vec::new(),
+            rejoin: Vec::new(),
         }
     }
 
@@ -317,9 +390,41 @@ mod tests {
     }
 
     #[test]
-    fn server_problem_shows_the_first_line() {
-        let c = card(&status(Phase::ServerProblem("port 27312 on this PC is already in use\nmore".into()))).unwrap();
+    fn problems_show_the_first_line() {
+        let p = Problem {
+            title: "The game server is not running".into(),
+            detail: "port 27312 on this PC is already in use\nmore".into(),
+            needs_new_code: false,
+        };
+        let c = card(&status(Phase::Problem(p.clone()))).unwrap();
         assert!(c.body.starts_with("Port 27312 on this PC is already in use.\n"));
-        assert_eq!(c.action, Some(("Try again", Action::RetryServer)));
+        assert_eq!(c.action, Some(("Try again", Action::Retry)));
+        let p = Problem { title: "Could not join".into(), detail: "ask for the new one".into(), needs_new_code: true };
+        let c = card(&status(Phase::Problem(p))).unwrap();
+        assert_eq!(c.body, "Ask for the new one.");
+        assert_eq!(c.action, Some(("Enter a code", Action::EnterCode)));
+    }
+
+    #[test]
+    fn footer_shows_hosting_and_joining() {
+        let mut st = status(Phase::Waiting { usb_mode: false });
+        assert!(matches!(footer(&st), Footer::Hint(_)));
+        st.net = NetStatus::Hosting(Hosting::default());
+        let Footer::Panel { code, lines, right, .. } = footer(&st) else { panic!() };
+        assert_eq!((code, right), (None, String::new()));
+        assert_eq!(lines, vec!["Getting your join code\u{2026}".to_string()]);
+        st.net = NetStatus::Hosting(Hosting {
+            code: Some("PSPC-AAAAA".into()),
+            friends: vec![("Sam".into(), 81)],
+            reach: Vec::new(),
+            warning: None,
+        });
+        let Footer::Panel { code, lines, right, .. } = footer(&st) else { panic!() };
+        assert_eq!(code.as_deref(), Some("PSPC-AAAAA"));
+        assert_eq!(right, "1 friend joined");
+        assert_eq!(lines, vec!["Sam  81 ms".to_string()]);
+        st.net = NetStatus::Joining(Joined { host: Some("Alex".into()), ping: Some(62), trouble: None, connecting: false });
+        let Footer::Panel { title, right, .. } = footer(&st) else { panic!() };
+        assert_eq!((title.as_str(), right.as_str()), ("Joined Alex's game", "62 ms"));
     }
 }

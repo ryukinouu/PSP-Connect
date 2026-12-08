@@ -2119,6 +2119,43 @@ static void memlayout_hack(){
 
 	// memory layout with just r6 loaded: log_memory_info: p2 startaddr 0x8800000 size 25165824 attr 0xf max 17314048 total 17314048
 
+	#ifdef PSPCONNECT
+	// What the layout looks like before the change, and where another plugin
+	// that keeps memory in p9 (PSP-Projector) was loaded.
+	printk("%s: before: p2 addr 0x%x size 0x%x attr 0x%x data 0x%x data->size 0x%x\n", __func__,
+		partition_2->address, partition_2->size, partition_2->attributes, (u32)partition_2->data,
+		partition_2->data != NULL ? partition_2->data->size : 0);
+	printk("%s: before: p9 addr 0x%x size 0x%x attr 0x%x data 0x%x data->size 0x%x\n", __func__,
+		partition_9->address, partition_9->size, partition_9->attributes, (u32)partition_9->data,
+		partition_9->data != NULL ? partition_9->data->size : 0);
+	{
+		SceModule2 *ppj = (SceModule2 *)sceKernelFindModuleByName("PSPProjector");
+		if (ppj != NULL)
+			printk("%s: PSPProjector text 0x%x size 0x%x\n", __func__, ppj->text_addr, ppj->text_size);
+		else
+			printk("%s: PSPProjector not loaded\n", __func__);
+	}
+	log_memory_info();
+	#endif
+
+	#ifdef PSPCONNECT
+	// PSP-Projector, loaded before us, brings USB up at once, and its PC app
+	// starts a stream, which allocates capture buffers in p9, while this runs.
+	// So: no other thread may allocate during the change, and when p2 or p9
+	// already hold memory their sizes stay. Rewriting the free block's size
+	// under a live allocation corrupts the partition (seen on hardware: the
+	// game crashed at boot or when it loaded the network modules into p9).
+	int p9_id = is_vita() ? 11 : 9;
+	int intr = sceKernelCpuSuspendIntr();
+	int p2_free = sceKernelPartitionTotalFreeMemSize(2);
+	int p9_free = sceKernelPartitionTotalFreeMemSize(p9_id);
+	int resize = p2_free == (int)partition_2->size && p9_free == (int)partition_9->size;
+	if (!resize){
+		// Same memory through the user segment, readable by the network modules.
+		partition_9->address &= 0x1FFFFFFF;
+		partition_9->attributes = 0xf;
+	}else{
+	#endif
 	// to be vita safe, keep p2 + p11 within 40MB
 	if (should_enable_highmem_for_game()){
 		partition_2->size = (40 - 5) * 1024 * 1024;
@@ -2140,6 +2177,9 @@ static void memlayout_hack(){
 	partition_9->address = 0x08800000 + partition_2->size;
 	partition_9->data->size = (((partition_9->size >> 8) << 9) | 0xFC);
 	partition_9->attributes = 0xf;
+	#ifdef PSPCONNECT
+	}
+	#endif
 
 	// Change memory protection
 	u32 *prot = (u32 *)0xBC000040;
@@ -2152,7 +2192,19 @@ static void memlayout_hack(){
 	sceKernelDcacheWritebackInvalidateAll();
 	sceKernelIcacheClearAll();
 
+	#ifdef PSPCONNECT
+	sceKernelCpuResumeIntr(intr);
+	if (!resize){
+		printk("%s: p2 or p9 already in use (free %d of %d, %d of %d): sizes kept\n", __func__,
+			p2_free, partition_2->size, p9_free, partition_9->size);
+	}
+	#endif
 	printk("%s: changed partition layout\n", __func__);
+	#ifdef PSPCONNECT
+	printk("%s: after: p9 addr 0x%x size 0x%x attr 0x%x data->size 0x%x\n", __func__,
+		partition_9->address, partition_9->size, partition_9->attributes, partition_9->data->size);
+	log_memory_info();
+	#endif
 }
 
 SceUID alloc_partition_memory(int part, const char *name, int type, SceSize size, void *addr){
@@ -2536,12 +2588,124 @@ int ge_list_enqueue(const void *list, void *stall, int cbid, PspGeListArgs *arg)
 }
 
 // Online Module Start Patcher
+#ifdef PSPCONNECT
+// PSP-Projector streaming while the network modules are loaded and patched
+// freezes the PSP (seen on hardware with BlazBlue: every time while streaming,
+// never with the stream stopped, and streaming once the network is up is fine).
+// So its capture and sender threads are held from the first network module
+// until aemu's own modules are in, and let go a second later (or after 15 s
+// whatever happens). The picture pauses briefly; the stream carries on.
+#define PROJECTOR_HOLD_MAX_US 15000000
+#define PROJECTOR_RELEASE_DELAY_US 1000000
+
+static const char *projector_threads[] = { "PSPProjectorCapture", "PSPProjectorSender" };
+static SceUID projector_held[2] = { -1, -1 };
+static volatile u32 projector_release_at = 0;
+static volatile int projector_holding = 0;
+
+static SceUID pspconnect_find_thread(const char *name)
+{
+	static SceUID ids[256];
+	int count = 0;
+	if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, sizeof(ids) / sizeof(ids[0]), &count) < 0)
+		return -1;
+	for (int i = 0; i < count && i < (int)(sizeof(ids) / sizeof(ids[0])); i++)
+	{
+		SceKernelThreadInfo info;
+		memset(&info, 0, sizeof(info));
+		info.size = sizeof(info);
+		if (sceKernelReferThreadStatus(ids[i], &info) == 0 && strcmp(info.name, name) == 0)
+			return ids[i];
+	}
+	return -1;
+}
+
+static void pspconnect_release_projector(void)
+{
+	for (int i = 0; i < 2; i++)
+	{
+		if (projector_held[i] >= 0)
+		{
+			int ret = sceKernelResumeThread(projector_held[i]);
+			printk("%s: resumed %s, 0x%x\n", __func__, projector_threads[i], ret);
+			projector_held[i] = -1;
+		}
+	}
+	projector_holding = 0;
+}
+
+static int pspconnect_projector_watch(SceSize args, void *argp)
+{
+	u32 start = sceKernelGetSystemTimeLow();
+	for (;;)
+	{
+		sceKernelDelayThread(100000);
+		u32 now = sceKernelGetSystemTimeLow();
+		if (projector_release_at != 0 && (int)(now - projector_release_at) >= 0)
+			break;
+		if (now - start >= PROJECTOR_HOLD_MAX_US)
+		{
+			printk("%s: network setup did not finish in time, letting go\n", __func__);
+			break;
+		}
+	}
+	pspconnect_release_projector();
+	sceKernelExitDeleteThread(0);
+	return 0;
+}
+
+static void pspconnect_hold_projector(void)
+{
+	if (projector_holding)
+		return;
+	int held = 0;
+	for (int i = 0; i < 2; i++)
+	{
+		SceUID uid = pspconnect_find_thread(projector_threads[i]);
+		if (uid < 0)
+			continue;
+		int ret = sceKernelSuspendThread(uid);
+		printk("%s: suspended %s, 0x%x\n", __func__, projector_threads[i], ret);
+		if (ret >= 0)
+		{
+			projector_held[i] = uid;
+			held++;
+		}
+	}
+	if (held == 0)
+		return;
+	projector_holding = 1;
+	projector_release_at = 0;
+	SceUID thid = sceKernelCreateThread("pspconnect_ppj_hold", pspconnect_projector_watch, 0x10, 0x1000, 0, NULL);
+	if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0)
+	{
+		printk("%s: no watch thread, 0x%x: letting go now\n", __func__, thid);
+		pspconnect_release_projector();
+	}
+}
+
+static void pspconnect_projector_net_ready(void)
+{
+	if (!projector_holding)
+		return;
+	u32 at = sceKernelGetSystemTimeLow() + PROJECTOR_RELEASE_DELAY_US;
+	projector_release_at = at != 0 ? at : 1;
+}
+#endif
+
 int online_patcher(SceModule2 * module)
 {
 	// Try to do this before stargate
 	int sysctrl_patcher_result = sysctrl_patcher(module);
 
 	printk("%s: module start %s text_addr 0x%x\n", __func__, module->modname, module->text_addr);
+
+	#ifdef PSPCONNECT
+	if (strcmp(module->modname, "sceNet_Service") == 0)
+		pspconnect_hold_projector();
+	else if (strcmp(module->modname, "aemu_postoffice_client") == 0)
+		pspconnect_projector_net_ready();
+	#endif
 
 	static SceModule2 * game_module;
 

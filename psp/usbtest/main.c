@@ -59,6 +59,44 @@ static void setup_callbacks(void)
 	}
 }
 
+/* "Next to PSP-Projector" (SQUARE): its plugin, loaded before usblink starts. */
+static SceUID g_ppj_mod = 0;
+static int g_ppj_wait_ms = -1;
+
+static SceUID load_projector(void)
+{
+	SceUID mod = kuKernelLoadModule("ms0:/SEPLUGINS/psp-projector.prx", 0, NULL);
+	if (mod < 0) {
+		return mod;
+	}
+	int status = 0;
+	int ret = sceKernelStartModule(mod, 0, NULL, &status, NULL);
+	if (ret < 0) {
+		return ret;
+	}
+	/* It brings USB up from its own thread; wait for that, as the game plugin does. */
+	g_ppj_wait_ms = 0;
+	while (g_ppj_wait_ms < 10000 && !(sceUsbGetState() & PSP_USB_ACTIVATED)) {
+		sceKernelDelayThread(100000);
+		g_ppj_wait_ms += 100;
+	}
+	return mod;
+}
+
+static void format_steps(const UsbLinkStatus *st, char *out, int cap)
+{
+	int len = 0;
+	unsigned int n = st->step_count < USBLINK_STEP_LOG_SIZE ? st->step_count : USBLINK_STEP_LOG_SIZE;
+	out[0] = '\0';
+	for (unsigned int i = 0; i < n && len < cap - 1; i++) {
+		int r = snprintf(out + len, cap - len, "%s=%X ", st->steps[i].what, st->steps[i].ret);
+		if (r < 0) {
+			break;
+		}
+		len += r;
+	}
+}
+
 static SceUID load_usblink(void)
 {
 	char path[300];
@@ -118,6 +156,14 @@ static void write_log(const UsbLinkStatus *st, SceUID mod, int start_ret)
 	LOG("module=0x%08X start=0x%08X\r\n", mod, start_ret);
 	LOG("mode=%d pid=0x%04X bcd=0x%04X usb_state=0x%03X (%s)\r\n", st->mode, st->pid, st->bcd_device,
 	    st->usb_state, usb_state_text(st->usb_state));
+	LOG("psp-projector module=0x%08X waited=%d ms; shared=%d interface=%d raw=%08X %08X %08X\r\n",
+	    g_ppj_mod, g_ppj_wait_ms, st->shared, st->interface_number, st->interface_raw[0], st->interface_raw[1],
+	    st->interface_raw[2]);
+	{
+		char steps[300];
+		format_steps(st, steps, sizeof(steps));
+		LOG("steps (%u): %.170s\r\n", st->step_count, steps);
+	}
 	LOG("attach=%d detach=%d speed=%d hello=%d\r\n", st->attach_count, st->detach_count, st->speed, st->hello_done);
 	LOG("rx_bytes=%u tx_bytes=%u rx_frames=%u tx_frames=%u echo=%u bad=%u\r\n", st->rx_bytes, st->tx_bytes,
 	    st->rx_frames, st->tx_frames, st->echo_frames, st->bad_frames);
@@ -483,6 +529,7 @@ static void draw(const UsbLinkStatus *st, SceUID mod, int start_ret, int running
 		printf("Connect the USB cable to your PC, then press:\n");
 		printf("  X      start (normal)\n");
 		printf("  O      start (Windows auto-driver experiment)\n");
+		printf("  SQUARE start next to PSP-Projector (loads its plugin)\n");
 		printf("  START  quit\n\n");
 		printf("Then run pspconnect-usbtest.exe on the PC.\n");
 		return;
@@ -494,6 +541,14 @@ static void draw(const UsbLinkStatus *st, SceUID mod, int start_ret, int running
 		pspDebugScreenSetTextColor(0x4040FF);
 		printf("Start failed: 0x%08X at %s          \n", start_ret, st->last_error_where);
 		pspDebugScreenSetTextColor(0xFFFFFF);
+	}
+	if (g_ppj_mod != 0 || st->shared) {
+		char steps[300];
+		format_steps(st, steps, sizeof(steps));
+		printf("PSP-Projector: %s 0x%08X, waited %d ms; shared %s, interface %d     \n",
+		       g_ppj_mod < 0 ? "load failed" : "loaded", g_ppj_mod, g_ppj_wait_ms, st->shared ? "yes" : "no",
+		       st->interface_number);
+		printf("%-.130s\n", steps);
 	}
 	printf("USB: %-40s\n", usb_state_text(st->usb_state));
 	printf("PC driver: %-50s\n", st->attach_count == 0
@@ -567,8 +622,13 @@ int main(int argc, char *argv[])
 		if (pressed & PSP_CTRL_START) {
 			break;
 		}
-		if (!running && mod >= 0 && (pressed & (PSP_CTRL_CROSS | PSP_CTRL_CIRCLE))) {
-			int mode = (pressed & PSP_CTRL_CIRCLE) ? USBLINK_MODE_WCID : USBLINK_MODE_PLAIN;
+		if (!running && mod >= 0 && (pressed & (PSP_CTRL_CROSS | PSP_CTRL_CIRCLE | PSP_CTRL_SQUARE))) {
+			int mode = (pressed & PSP_CTRL_CROSS) ? USBLINK_MODE_PLAIN : USBLINK_MODE_WCID;
+			if (pressed & PSP_CTRL_SQUARE) {
+				pspDebugScreenClear();
+				printf("Loading PSP-Projector's plugin and waiting for its USB...\n");
+				g_ppj_mod = load_projector();
+			}
 			start_ret = usblinkStart(mode, 0x0100);
 			running = 1;
 			pspDebugScreenClear();

@@ -1,6 +1,7 @@
 //! The Win32 window, drawn with Direct2D and DirectWrite in psp-projector's style: a dark
 //! background, a top bar with a status dot and the menu button, centred cards with one blue
-//! action button, and short messages ("toasts") along the bottom.
+//! action button, a panel along the bottom while hosting or joining, and short messages
+//! ("toasts") above it.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -11,11 +12,15 @@ use std::time::{Duration, Instant};
 use pspconnect::console::{open_log_file, say};
 use pspconnect::driver::local_time;
 use pspconnect::engine::{Command, Engine, Phase, Status};
+use pspconnect::net::{self, Mode, NetStatus, HOST_PORT};
 use pspconnect::psp;
-use pspconnect::server::{data_dir, Target};
+use pspconnect::server::data_dir;
 use pspconnect::setup::PluginState;
+use pspconnect_tunnel::code::JoinCode;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -35,7 +40,13 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, UpdateWindow, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor, UpdateWindow,
+    ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS,
+};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -43,27 +54,33 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_RETURN, VK_SPACE,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetClientRect, GetMessageW, IsIconic, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDYES, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_OK, MB_YESNO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOWDEFAULT, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    FindWindowW, GetClientRect, GetMessageW, GetParent, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_CENTER, ES_UPPERCASE, HMENU, IDC_ARROW, IDNO, IDYES,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 use windows_numerics::Vector2;
 
-use crate::view::{self, Action, Card, Dot, Row};
+use crate::demo::Demo;
+use crate::view::{self, Action, Card, Dot, Footer, Row};
 
 const CLASS: PCWSTR = w!("PSP-Connect.Window");
 const TITLE: PCWSTR = w!("PSP-Connect");
 /// The engine's status changed.
 const WM_APP_STATUS: u32 = WM_APP + 1;
+/// Enter or Esc in the join code box (wParam: the key).
+const WM_APP_ENTRY_KEY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
 const TIMER: usize = 1;
@@ -77,6 +94,17 @@ const ID_GIVE_BACK: usize = 13;
 const ID_DRIVER: usize = 14;
 const ID_LOGS: usize = 15;
 const ID_ABOUT: usize = 16;
+const ID_LOCAL: usize = 20;
+const ID_HOST: usize = 21;
+const ID_JOIN: usize = 22;
+const ID_COPY_CODE: usize = 23;
+const ID_NEW_CODE: usize = 24;
+/// The join code box.
+const ID_ENTRY: usize = 100;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_LIMITTEXT: u32 = 0x00C5;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const CF_UNICODETEXT: u32 = 13;
 
 type Rgb = (f32, f32, f32);
 const BACKGROUND: Rgb = (0.035, 0.035, 0.043);
@@ -89,12 +117,19 @@ const BLUE: Rgb = (0.22, 0.50, 0.96);
 const BLUE_HOT: Rgb = (0.30, 0.58, 1.0);
 const BLUE_DOWN: Rgb = (0.16, 0.42, 0.86);
 const TOAST: Rgb = (0.08, 0.08, 0.09);
+/// The join code box (also its GDI colour, as 0x00BBGGRR).
+const FIELD: Rgb = (0.125, 0.125, 0.145);
+const FIELD_GDI: u32 = 0x0025_2020;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hit {
     None,
     Action,
     Menu,
+    /// Copy the join code.
+    Copy,
+    /// Close the join code box.
+    Cancel,
 }
 
 struct Fonts {
@@ -107,6 +142,10 @@ struct Fonts {
     row_bold: IDWriteTextFormat,
     row_right: IDWriteTextFormat,
     row_center: IDWriteTextFormat,
+    /// Small wrapped text in the bottom panel.
+    note: IDWriteTextFormat,
+    /// The join code.
+    code: IDWriteTextFormat,
 }
 
 fn make_fonts(dw: &IDWriteFactory, scale: f32) -> windows::core::Result<Fonts> {
@@ -152,6 +191,8 @@ fn make_fonts(dw: &IDWriteFactory, scale: f32) -> windows::core::Result<Fonts> {
         row_bold: format(ui, 14.0, semi, l, m, true)?,
         row_right: format(ui, 13.0, normal, r, m, true)?,
         row_center: format(ui, 14.0, normal, c, m, true)?,
+        note: format(ui, 13.0, normal, l, n, false)?,
+        code: format(w!("Consolas"), 18.0, semi, l, m, false)?,
     })
 }
 
@@ -172,9 +213,13 @@ struct Painter<'a> {
     scale: f32,
     cw: f32,
     ch: f32,
+    /// The bottom of the space for cards (above the bottom panel).
+    bottom: f32,
     hot: Hit,
     down: Hit,
     hits: Vec<(Hit, D2D_RECT_F)>,
+    /// Where the join code box goes, while it is shown.
+    field: Option<D2D_RECT_F>,
 }
 
 impl Painter<'_> {
@@ -246,15 +291,27 @@ impl Painter<'_> {
     fn button(&mut self, label: &str, top: f32) {
         let (bw, bh) = (self.px(190.0), self.px(38.0));
         let rc = rect((self.cw - bw) / 2.0, top, (self.cw + bw) / 2.0, top + bh);
-        self.hits.push((Hit::Action, rc));
-        let c = if self.down == Hit::Action {
-            BLUE_DOWN
-        } else if self.hot == Hit::Action {
-            BLUE_HOT
+        self.button_at(Hit::Action, label, rc, true);
+    }
+
+    /// A blue button, or a quiet one (`primary` false).
+    fn button_at(&mut self, id: Hit, label: &str, rc: D2D_RECT_F, primary: bool) {
+        self.hits.push((id, rc));
+        let (down, hot) = (self.down == id, self.hot == id);
+        if primary {
+            self.color(
+                if down {
+                    BLUE_DOWN
+                } else if hot {
+                    BLUE_HOT
+                } else {
+                    BLUE
+                },
+                1.0,
+            );
         } else {
-            BLUE
-        };
-        self.color(c, 1.0);
+            self.color(WHITE, if down { 0.22 } else if hot { 0.16 } else { 0.09 });
+        }
         self.round(rc, self.px(6.0));
         self.color(WHITE, 1.0);
         self.text(label, &self.f.button, rc);
@@ -300,7 +357,7 @@ impl Painter<'_> {
         let body_h = if card.body.is_empty() { 0.0 } else { self.height(&card.body, &self.f.body, w) + self.px(6.0) };
         let notice_h = notice.map(|n| self.height(n, &self.f.body, w) + self.px(16.0)).unwrap_or(0.0);
         let action_h = if card.action.is_some() { self.px(58.0) } else { 0.0 };
-        let mut y = self.px(52.0).max((self.ch - (title_h + body_h + notice_h + action_h)) / 2.0);
+        let mut y = self.px(52.0).max((self.bottom - (title_h + body_h + notice_h + action_h)) / 2.0);
 
         self.color(WHITE, 0.96);
         self.text(&card.title, &self.f.title, rect(x, y, x + w, y + title_h));
@@ -328,7 +385,7 @@ impl Painter<'_> {
         let (row_h, pad, gap) = (self.px(28.0), self.px(12.0), self.px(20.0));
 
         // As many rows as fit between the bar and the toasts.
-        let room = self.ch - self.px(52.0) - self.px(64.0) - title_h - body_h - gap - 2.0 * pad;
+        let room = self.bottom - self.px(52.0) - self.px(46.0) - title_h - body_h - gap - 2.0 * pad;
         let fit = (room / row_h).floor().max(0.0) as usize;
         if rows.len() > fit {
             let more = rows.len() - fit.saturating_sub(1);
@@ -339,7 +396,7 @@ impl Painter<'_> {
         }
         let panel_h = if rows.is_empty() { 0.0 } else { rows.len() as f32 * row_h + 2.0 * pad };
         let total = title_h + body_h + if panel_h > 0.0 { gap + panel_h } else { 0.0 };
-        let mut y = self.px(52.0).max((self.ch - total) / 2.0);
+        let mut y = self.px(52.0).max((self.bottom - self.px(40.0) - total) / 2.0);
 
         self.color(WHITE, 0.96);
         self.text(&title, &self.f.title, rect(x, y, x + w, y + title_h));
@@ -386,10 +443,110 @@ impl Painter<'_> {
         }
     }
 
+    /// Asks for a join code; the box itself is an edit control placed over [`Painter::field`].
+    fn entry(&mut self, error: Option<&str>) {
+        let (x, w) = self.column();
+        let title = "Join a friend's game";
+        let body = "Paste the join code your friend sent you.";
+        let title_h = self.height(title, &self.f.title, w) + self.px(14.0);
+        let body_h = self.height(body, &self.f.body, w) + self.px(16.0);
+        let field_h = self.px(46.0);
+        let error_h = error.map(|e| self.height(e, &self.f.body, w) + self.px(12.0)).unwrap_or(0.0);
+        let buttons_h = self.px(38.0);
+        let total = title_h + body_h + field_h + error_h + self.px(20.0) + buttons_h;
+        let mut y = self.px(52.0).max((self.bottom - total) / 2.0);
+        self.color(WHITE, 0.96);
+        self.text(title, &self.f.title, rect(x, y, x + w, y + title_h));
+        y += title_h;
+        self.color(WHITE, 0.72);
+        self.text(body, &self.f.body, rect(x, y, x + w, y + body_h));
+        y += body_h;
+        let fw = w.min(self.px(520.0));
+        let field = rect((self.cw - fw) / 2.0, y, (self.cw + fw) / 2.0, y + field_h);
+        self.color(FIELD, 1.0);
+        self.round(field, self.px(6.0));
+        self.field = Some(field);
+        y += field_h;
+        if let Some(e) = error {
+            self.color(AMBER, 0.95);
+            self.text(e, &self.f.body, rect(x, y + self.px(10.0), x + w, y + error_h));
+            y += error_h;
+        }
+        y += self.px(20.0);
+        let (bw, gap) = (self.px(150.0), self.px(12.0));
+        let left = self.cw / 2.0 - bw - gap / 2.0;
+        self.button_at(Hit::Action, "Join", rect(left, y, left + bw, y + buttons_h), true);
+        let left = self.cw / 2.0 + gap / 2.0;
+        self.button_at(Hit::Cancel, "Cancel", rect(left, y, left + bw, y + buttons_h), false);
+    }
+
+    /// The panel along the bottom (hosting or joining) or a quiet line; sets [`Painter::bottom`].
+    fn footer(&mut self, footer: &Footer) {
+        let margin = self.px(16.0);
+        match footer {
+            Footer::Hint(t) => {
+                let h = self.px(24.0);
+                let rc = rect(self.px(16.0), self.ch - margin - h, self.cw - self.px(16.0), self.ch - margin);
+                self.color(WHITE, 0.42);
+                self.text(t, &self.f.row_center, rc);
+                self.bottom = rc.top - self.px(4.0);
+            }
+            Footer::Panel { title, right: side, code, lines, warning } => {
+                let (x, w) = self.column();
+                let pad = self.px(14.0);
+                let inner = w - 2.0 * pad;
+                let (title_h, line_h) = (self.px(24.0), self.px(22.0));
+                let (bw, bh) = (self.px(84.0), self.px(32.0));
+                // The code is long: it wraps between its groups of five.
+                let code_text = code.as_ref().map(|c| {
+                    let group_w = self.width("XXXXX-", &self.f.code).max(1.0);
+                    let per_line = ((inner - bw - self.px(12.0)) / group_w).floor().max(1.0) as usize;
+                    let groups: Vec<&str> = c.split('-').collect();
+                    groups.chunks(per_line).map(|g| g.join("-")).collect::<Vec<_>>().join("-\n")
+                });
+                let code_h = code_text
+                    .as_ref()
+                    .map(|t| (t.lines().count() as f32 * self.px(24.0) + self.px(14.0)).max(self.px(46.0)))
+                    .unwrap_or(0.0);
+                let warning_h = warning.as_ref().map(|t| self.height(t, &self.f.note, inner) + self.px(8.0)).unwrap_or(0.0);
+                let h = pad + title_h + code_h + lines.len() as f32 * line_h + warning_h + pad;
+                let top = self.ch - margin - h;
+                self.color(WHITE, 0.05);
+                self.round(rect(x, top, x + w, top + h), self.px(8.0));
+                let (left, right) = (x + pad, x + w - pad);
+                let mut y = top + pad;
+                let right_w = self.px(140.0);
+                self.color(WHITE, 0.95);
+                self.text(title, &self.f.row_bold, rect(left, y, right - right_w, y + title_h));
+                self.color(WHITE, 0.55);
+                self.text(side, &self.f.row_right, rect(right - right_w, y, right, y + title_h));
+                y += title_h;
+                if let Some(code) = &code_text {
+                    let by = y + (code_h - bh) / 2.0;
+                    self.color(WHITE, 0.98);
+                    self.text(code, &self.f.code, rect(left, y, right - bw - self.px(10.0), y + code_h));
+                    self.button_at(Hit::Copy, "Copy", rect(right - bw, by, right, by + bh), true);
+                    y += code_h;
+                }
+                for l in lines {
+                    self.color(WHITE, 0.72);
+                    self.text(l, &self.f.row, rect(left, y, right, y + line_h));
+                    y += line_h;
+                }
+                if let Some(t) = warning {
+                    self.color(AMBER, 0.95);
+                    self.text(t, &self.f.note, rect(left, y + self.px(6.0), right, y + warning_h));
+                }
+                self.bottom = top - self.px(8.0);
+            }
+        }
+    }
+
     fn toast(&self, t: &str) {
         let h = self.px(34.0);
         let w = (self.width(t, &self.f.button) + self.px(36.0)).min(self.cw - self.px(24.0));
-        let rc = rect((self.cw - w) / 2.0, self.ch - h - self.px(22.0), (self.cw + w) / 2.0, self.ch - self.px(22.0));
+        let bottom = self.bottom - self.px(6.0);
+        let rc = rect((self.cw - w) / 2.0, bottom - h, (self.cw + w) / 2.0, bottom);
         self.color(TOAST, 0.88);
         self.round(rc, h / 2.0);
         self.color(WHITE, 0.96);
@@ -416,10 +573,24 @@ struct App {
     toasts: VecDeque<String>,
     toast: Option<(String, Instant)>,
     last_redraw: Instant,
+    /// The join code box, while it is shown.
+    entry: Option<Entry>,
+    /// Where the window wants the join code box (client pixels), after painting.
+    field: Option<RECT>,
+}
+
+/// The join code box: an edit control on the window.
+struct Entry {
+    edit: HWND,
+    font: HFONT,
+    font_scale: f32,
+    error: Option<String>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The join code box's background, for WM_CTLCOLOREDIT (answered without the app).
+    static FIELD_BRUSH: RefCell<Option<HBRUSH>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` on the app, unless it does not exist yet or is in use (a message sent while
@@ -490,28 +661,50 @@ impl App {
             scale: self.scale,
             cw: self.cw,
             ch: self.ch,
+            bottom: self.ch,
             hot: self.hot,
             down: self.down,
             hits: Vec::new(),
+            field: None,
         };
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&D2D1_COLOR_F { r: BACKGROUND.0, g: BACKGROUND.1, b: BACKGROUND.2, a: 1.0 }));
         }
-        match view::card(&self.st) {
-            Some(card) => p.card(&card, self.st.notice.as_deref()),
-            None => p.connected(&self.st),
+        p.footer(&view::footer(&self.st));
+        if let Some(e) = &self.entry {
+            p.entry(e.error.as_deref());
+        } else {
+            match view::card(&self.st) {
+                Some(card) => p.card(&card, self.st.notice.as_deref()),
+                None => p.connected(&self.st),
+            }
         }
         if let Some((t, _)) = &self.toast {
             p.toast(t);
         }
         p.bar(&self.st);
         let hits = std::mem::take(&mut p.hits);
+        let field = p.field;
         let drawn = unsafe { rt.EndDraw(None, None) };
         self.hits = hits;
+        // The box's text sits in the middle of the drawn field.
+        self.field = field.map(|f| {
+            let inset = (f.bottom - f.top - self.px(24.0)).max(0.0) / 2.0;
+            RECT {
+                left: (f.left + self.px(10.0)) as i32,
+                top: (f.top + inset) as i32,
+                right: (f.right - self.px(10.0)) as i32,
+                bottom: (f.bottom - inset) as i32,
+            }
+        });
         if drawn.is_err() {
             self.discard_target();
         }
+    }
+
+    fn px(&self, v: f32) -> f32 {
+        v * self.scale
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -608,7 +801,129 @@ impl App {
     }
 
     fn action(&self) -> Option<Action> {
+        if self.entry.is_some() {
+            return None;
+        }
         view::card(&self.st).and_then(|c| c.action).map(|(_, a)| a)
+    }
+
+    fn toast_now(&mut self, t: &str) {
+        self.toasts.push_back(t.to_string());
+        self.toast = None;
+        self.next_toast();
+        self.redraw();
+    }
+
+    /// Shows the join code box, with the code on the clipboard if there is one.
+    fn open_entry(&mut self) {
+        if self.entry.is_some() {
+            return;
+        }
+        let pasted = clipboard_text().filter(|t| JoinCode::parse(t).is_ok());
+        unsafe {
+            let inst = GetModuleHandleW(PCWSTR::null()).map(|m| HINSTANCE(m.0)).ok();
+            let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | ES_CENTER | ES_UPPERCASE) as u32);
+            let Ok(edit) = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                PCWSTR::null(),
+                style,
+                0,
+                0,
+                10,
+                10,
+                Some(self.hwnd),
+                Some(HMENU(ID_ENTRY as *mut c_void)),
+                inst,
+                None,
+            ) else {
+                return;
+            };
+            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(120)), None);
+            let cue: Vec<u16> = "PSPC-...".encode_utf16().chain(Some(0)).collect();
+            SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+            if let Some(t) = &pasted {
+                let _ = SetWindowTextW(edit, &HSTRING::from(t.trim()));
+                SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            self.entry = Some(Entry { edit, font: HFONT::default(), font_scale: 0.0, error: None });
+        }
+        self.redraw();
+    }
+
+    fn close_entry(&mut self) {
+        if let Some(e) = self.entry.take() {
+            unsafe {
+                let _ = DestroyWindow(e.edit);
+                if !e.font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(e.font.0));
+                }
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+        self.redraw();
+    }
+
+    /// Places the join code box over its field, after painting.
+    fn place_entry(&mut self) {
+        let scale = self.scale;
+        let (Some(e), Some(r)) = (self.entry.as_mut(), self.field) else { return };
+        unsafe {
+            if e.font_scale != scale {
+                let font = CreateFontW(
+                    -(19.0 * scale) as i32,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Consolas"),
+                );
+                SendMessageW(e.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                if !e.font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(e.font.0));
+                }
+                e.font = font;
+                e.font_scale = scale;
+            }
+            let _ = MoveWindow(e.edit, r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+            if !IsWindowVisible(e.edit).as_bool() {
+                let _ = ShowWindow(e.edit, SW_SHOW);
+                let _ = SetFocus(Some(e.edit));
+            }
+        }
+    }
+
+    /// Joins with the code in the box, or says what is wrong with it.
+    fn submit_entry(&mut self) {
+        let own = match &self.st.net {
+            NetStatus::Hosting(h) => h.code.clone(),
+            _ => None,
+        };
+        let Some(e) = self.entry.as_mut() else { return };
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetWindowTextW(e.edit, &mut buf) }.max(0) as usize;
+        let text = String::from_utf16_lossy(&buf[..n]);
+        match JoinCode::parse(&text) {
+            Err(err) => e.error = Some(format!("{err:#}")),
+            Ok(code) if own.as_deref() == Some(code.to_text().as_str()) => {
+                e.error = Some("This is your own join code: send it to your friend.".into())
+            }
+            Ok(code) => {
+                let code = code.to_text();
+                self.close_entry();
+                self.send(Command::SetMode(Mode::Join(code)));
+                return;
+            }
+        }
+        self.redraw();
     }
 
     fn send(&self, c: Command) {
@@ -621,9 +936,70 @@ impl App {
         self.send(match a {
             Action::SetUpPsp => Command::SetUpPsp,
             Action::InstallDriver => Command::InstallDriver,
-            Action::RetryServer => Command::RetryServer,
+            Action::Retry => Command::Retry,
+            Action::EnterCode => return,
         });
     }
+}
+
+/// The clipboard's text, if it has some.
+fn clipboard_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let mem = HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while n < 4096 && *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let ok = (|| {
+            EmptyClipboard().ok()?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).ok()?;
+            let p = GlobalLock(mem) as *mut u16;
+            if p.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+            let _ = GlobalUnlock(mem);
+            // The clipboard owns the memory from here.
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).ok()?;
+            Some(())
+        })()
+        .is_some();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Copies the join code, with a toast.
+fn copy_code(hwnd: HWND) {
+    let code = with_app(|a| match &a.st.net {
+        NetStatus::Hosting(h) => h.code.clone(),
+        _ => None,
+    });
+    let Some(Some(code)) = code else { return };
+    let ok = copy_text(hwnd, &code);
+    with_app(|a| a.toast_now(if ok { "Join code copied" } else { "Could not copy the join code" }));
 }
 
 fn loword(v: usize) -> u32 {
@@ -645,8 +1021,46 @@ fn open(hwnd: HWND, what: &str) {
     }
 }
 
-fn message(hwnd: Option<HWND>, text: &str, caption: &str, style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> bool {
-    unsafe { MessageBoxW(hwnd, &HSTRING::from(text), &HSTRING::from(caption), style) == IDYES }
+fn message(hwnd: Option<HWND>, text: &str, caption: &str, style: MESSAGEBOX_STYLE) -> bool {
+    ask(hwnd, text, caption, style) == IDYES
+}
+
+fn ask(hwnd: Option<HWND>, text: &str, caption: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    unsafe { MessageBoxW(hwnd, &HSTRING::from(text), &HSTRING::from(caption), style) }
+}
+
+/// Host a game: asks whether the router may be asked to open the port.
+fn start_hosting(hwnd: HWND) {
+    let text = format!(
+        "Friends join your game over the internet with a join code that PSP-Connect shows here.\n\n\
+         For that, your router has to let them in on UDP port {HOST_PORT}. PSP-Connect can ask the router \
+         to open it (UPnP); it closes it again when you stop hosting.\n\n\
+         Ask the router to open the port?\n\n\
+         (Choose No if you have forwarded the port yourself, or do not want the router changed.)"
+    );
+    let r = ask(Some(hwnd), &text, "Host a game", MB_YESNOCANCEL | MB_ICONQUESTION);
+    if r == IDYES || r == IDNO {
+        with_app(|a| a.send(Command::SetMode(Mode::Host { upnp: r == IDYES })));
+    }
+}
+
+/// Play on this PC only, after asking if friends would be dropped.
+fn play_here(hwnd: HWND, st: &Status) {
+    let friends = match &st.net {
+        NetStatus::Hosting(h) => h.friends.len(),
+        _ => 0,
+    };
+    if friends > 0
+        && !message(
+            Some(hwnd),
+            "Friends are in your game: they are disconnected if you stop hosting.\n\nStop hosting?",
+            "PSP-Connect",
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    {
+        return;
+    }
+    with_app(|a| a.send(Command::SetMode(Mode::Local)));
 }
 
 fn about(hwnd: HWND) {
@@ -676,6 +1090,10 @@ fn show_menu(hwnd: HWND, at: POINT) {
             let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(menu, flags, id, &HSTRING::from(label));
         };
+        let check = |id: usize, label: &str, on: bool| {
+            let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(label));
+        };
         let separator = || {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         };
@@ -685,6 +1103,17 @@ fn show_menu(hwnd: HWND, at: POINT) {
         }
         if st.server_log.is_some() {
             add(ID_SERVER_LOG, "Open the server's log", true);
+        }
+        separator();
+        check(ID_LOCAL, "Play on this PC only", st.mode == Mode::Local);
+        check(ID_HOST, "Host a game for friends\u{2026}", matches!(st.mode, Mode::Host { .. }));
+        check(ID_JOIN, "Join a friend's game\u{2026}", matches!(st.mode, Mode::Join(_)));
+        if let NetStatus::Hosting(h) = &st.net {
+            add(ID_COPY_CODE, "Copy the join code", h.code.is_some());
+            add(ID_NEW_CODE, "Make a new join code\u{2026}", true);
+            for l in &h.reach {
+                add(0, l, false);
+            }
         }
         separator();
         add(ID_SETUP, "Set up PSP", stick.as_ref().is_some_and(|m| m.embedded && !m.ready()));
@@ -739,6 +1168,23 @@ fn show_menu(hwnd: HWND, at: POINT) {
         }
         ID_LOGS => open(hwnd, &data_dir().display().to_string()),
         ID_ABOUT => about(hwnd),
+        ID_LOCAL if st.mode != Mode::Local => play_here(hwnd, &st),
+        ID_HOST if !matches!(st.mode, Mode::Host { .. }) => start_hosting(hwnd),
+        ID_JOIN => {
+            with_app(App::open_entry);
+        }
+        ID_COPY_CODE => copy_code(hwnd),
+        ID_NEW_CODE => {
+            if message(
+                Some(hwnd),
+                "Make a new join code? The current code stops working, and friends who joined with it are \
+                 disconnected (they can join again with the new code).",
+                "PSP-Connect",
+                MB_YESNO | MB_ICONQUESTION,
+            ) {
+                with_app(|a| a.send(Command::NewCode));
+            }
+        }
         _ => {}
     }
 }
@@ -747,10 +1193,18 @@ fn clicked(hwnd: HWND, id: Hit) {
     match id {
         Hit::Action => {
             with_app(|a| {
-                if let Some(action) = a.action() {
+                if a.entry.is_some() {
+                    a.submit_entry();
+                } else if a.action() == Some(Action::EnterCode) {
+                    a.open_entry();
+                } else if let Some(action) = a.action() {
                     a.run(action);
                 }
             });
+        }
+        Hit::Copy => copy_code(hwnd),
+        Hit::Cancel => {
+            with_app(App::close_entry);
         }
         Hit::Menu => {
             let Some(Some(r)) = with_app(|a| a.hit_rect(Hit::Menu)) else { return };
@@ -769,6 +1223,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_PAINT => {
             with_app(App::paint);
             let _ = ValidateRect(Some(hwnd), None);
+            with_app(App::place_entry);
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wp.0 as *mut c_void);
+            let _ = SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+            let _ = SetBkColor(hdc, COLORREF(FIELD_GDI));
+            let brush = FIELD_BRUSH.with(|b| *b.borrow_mut().get_or_insert_with(|| CreateSolidBrush(COLORREF(FIELD_GDI))));
+            LRESULT(brush.0 as isize)
+        }
+        WM_APP_ENTRY_KEY => {
+            if wp.0 == VK_ESCAPE.0 as usize {
+                with_app(App::close_entry);
+            } else {
+                with_app(App::submit_entry);
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -790,7 +1260,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_GETMINMAXINFO => {
             let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let mm = &mut *(lp.0 as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT { x: (460.0 * s) as i32, y: (340.0 * s) as i32 };
+            mm.ptMinTrackSize = POINT { x: (480.0 * s) as i32, y: (440.0 * s) as i32 };
             LRESULT(0)
         }
         WM_TIMER => {
@@ -855,10 +1325,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_KEYDOWN => {
             if wp.0 == VK_RETURN.0 as usize || wp.0 == VK_SPACE.0 as usize {
                 with_app(|a| {
-                    if let Some(action) = a.action() {
+                    if a.action() == Some(Action::EnterCode) {
+                        a.open_entry();
+                    } else if let Some(action) = a.action() {
                         a.run(action);
                     }
                 });
+            } else if wp.0 == VK_ESCAPE.0 as usize {
+                with_app(App::close_entry);
             }
             LRESULT(0)
         }
@@ -877,23 +1351,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
 /// What the window shows: the engine's work, or a demo screen.
 enum Start {
-    Engine(Target),
-    Demo(Status, Option<&'static str>),
+    /// The mode: from the command line, else as chosen last time.
+    Engine(Option<Mode>),
+    Demo(Demo),
 }
 
 const USAGE: &str = "Usage: PSP-Connect.exe [--server HOST] [--demo SCREEN]";
 
 fn parse_args(args: &[String]) -> Result<Start, String> {
-    let mut start = Start::Engine(Target::Local);
+    let mut start = Start::Engine(None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--server" => match it.next() {
-                Some(h) if !h.is_empty() => start = Start::Engine(Target::Remote(h.clone())),
+                Some(h) if !h.is_empty() => start = Start::Engine(Some(Mode::Remote(h.clone()))),
                 _ => return Err(format!("--server needs a host name or address.\n\n{USAGE}")),
             },
             "--demo" => match it.next().and_then(|s| crate::demo::status(s)) {
-                Some((st, toast)) => start = Start::Demo(st, toast),
+                Some(demo) => start = Start::Demo(demo),
                 None => return Err(format!("--demo needs one of: {}.\n\n{USAGE}", crate::demo::SCREENS)),
             },
             other => return Err(format!("Unknown option {other}.\n\n{USAGE}")),
@@ -971,7 +1446,8 @@ fn run(start: Start) -> windows::core::Result<()> {
         if RegisterClassExW(&wc) == 0 {
             return Err(windows::core::Error::from_win32());
         }
-        let style = WS_OVERLAPPEDWINDOW;
+        // Clip children: the join code box is an edit control on the window.
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
@@ -988,7 +1464,7 @@ fn run(start: Start) -> windows::core::Result<()> {
         )?;
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = dpi as f32 / 96.0;
-        let mut rc = RECT { left: 0, top: 0, right: (760.0 * scale) as i32, bottom: (500.0 * scale) as i32 };
+        let mut rc = RECT { left: 0, top: 0, right: (760.0 * scale) as i32, bottom: (560.0 * scale) as i32 };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE::default(), dpi);
         let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         // A dark title bar, where Windows supports it (DWMWA_USE_IMMERSIVE_DARK_MODE).
@@ -998,10 +1474,11 @@ fn run(start: Start) -> windows::core::Result<()> {
         let _ = GetClientRect(hwnd, &mut client);
 
         let raw = hwnd.0 as isize;
+        let mut enter_code = false;
         let (engine, st, toast) = match start {
-            Start::Engine(target) => {
+            Start::Engine(mode) => {
                 let engine = Engine::start(
-                    target,
+                    mode.or_else(net::load_mode).unwrap_or(Mode::Local),
                     Box::new(move || {
                         let _ = PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_STATUS, WPARAM(0), LPARAM(0));
                     }),
@@ -1010,7 +1487,11 @@ fn run(start: Start) -> windows::core::Result<()> {
                 (Some(engine), st, None)
             }
             // A demo's toast stays up.
-            Start::Demo(st, toast) => (None, st, toast.map(|t| (t.to_string(), Instant::now() + Duration::from_secs(3600)))),
+            Start::Demo(demo) => {
+                enter_code = demo.enter_code;
+                let toast = demo.toast.map(|t| (t.to_string(), Instant::now() + Duration::from_secs(3600)));
+                (None, demo.status, toast)
+            }
         };
         APP.with(|cell| {
             *cell.borrow_mut() = Some(App {
@@ -1032,14 +1513,28 @@ fn run(start: Start) -> windows::core::Result<()> {
                 toasts: VecDeque::new(),
                 toast,
                 last_redraw: Instant::now(),
+                entry: None,
+                field: None,
             })
         });
+        if enter_code {
+            with_app(App::open_entry);
+        }
         SetTimer(Some(hwnd), TIMER, 250, None);
         let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
         let _ = UpdateWindow(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            // Enter and Esc in the join code box go to the window.
+            if msg.message == WM_KEYDOWN
+                && (msg.wParam.0 == VK_RETURN.0 as usize || msg.wParam.0 == VK_ESCAPE.0 as usize)
+                && msg.hwnd != hwnd
+                && GetParent(msg.hwnd).is_ok_and(|p| p == hwnd)
+            {
+                let _ = PostMessageW(Some(hwnd), WM_APP_ENTRY_KEY, msg.wParam, LPARAM(0));
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

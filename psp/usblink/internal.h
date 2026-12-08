@@ -37,7 +37,7 @@ void link_kick(void);
 /* driver.c */
 int  drv_register(void);
 int  drv_unregister(void);
-void drv_configure(int mode, unsigned int bcd_device);
+void drv_configure(int mode, unsigned int bcd_device, int shared);
 int  drv_recv_start(void *buf, int size);     /* bulk OUT (PC -> PSP) */
 int  drv_recv_result(int *recvsize);          /* retcode of the finished recv */
 int  drv_send_start(const void *buf, int size); /* bulk IN (PSP -> PC) */

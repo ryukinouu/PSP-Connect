@@ -6,6 +6,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -198,6 +199,9 @@ pub enum Target {
     Local,
     /// Another aemu server: host name or address (ports 27312 and 27313).
     Remote(String),
+    /// A friend's game, through the tunnel to their PC: the local ports that carry the lobby and
+    /// relay connections there.
+    Tunnel { lobby: SocketAddr, relay: SocketAddr },
 }
 
 impl Target {
@@ -205,14 +209,12 @@ impl Target {
         match self {
             Target::Local => "this PC (127.0.0.1)".into(),
             Target::Remote(h) => h.clone(),
+            Target::Tunnel { .. } => "the host's PC".into(),
         }
     }
 
-    /// Looks the server up now (once per PSP session, so a slow DNS lookup never
-    /// holds up the relay) and returns the resolver for the bridge. The PSP asks for
-    /// address 0.0.0.0 ("the PC app's server") on the lobby or relay port; anything
-    /// else is refused.
-    pub fn resolver(&self) -> Result<Resolver> {
+    /// Looks up the server's lobby and relay addresses.
+    pub fn addrs(&self) -> Result<(SocketAddr, SocketAddr)> {
         let lookup = |port: u16| -> Result<SocketAddr> {
             match self {
                 Target::Local => Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
@@ -221,21 +223,38 @@ impl Target {
                     .with_context(|| format!("looking up {host}"))?
                     .next()
                     .with_context(|| format!("{host} has no address")),
+                Target::Tunnel { lobby, relay } => Ok(if port == LOBBY_PORT { *lobby } else { *relay }),
             }
         };
-        let lobby = lookup(LOBBY_PORT)?;
-        let relay = lookup(RELAY_PORT)?;
-        Ok(Box::new(move |r: &OpenRequest| {
-            if r.ip != [0, 0, 0, 0] {
-                return None;
-            }
-            match r.port {
-                LOBBY_PORT => Some(lobby),
-                RELAY_PORT => Some(relay),
-                _ => None,
-            }
-        }))
+        Ok((lookup(LOBBY_PORT)?, lookup(RELAY_PORT)?))
     }
+
+    /// Looks the server up now (once per PSP session, so a slow DNS lookup never holds up the
+    /// relay) and returns the resolver for the bridge.
+    pub fn resolver(&self) -> Result<Resolver> {
+        Ok(route_resolver(Arc::new(Mutex::new(Some(self.addrs()?)))))
+    }
+}
+
+/// Where the PSP's lobby and relay connections go now (None: refuse them). The app changes it
+/// when the user switches between playing here, hosting and joining, without restarting the
+/// PSP's session.
+pub type Route = Arc<Mutex<Option<(SocketAddr, SocketAddr)>>>;
+
+/// The bridge's resolver for a [`Route`]. The PSP asks for address 0.0.0.0 ("the PC app's
+/// server") on the lobby or relay port; anything else is refused.
+pub fn route_resolver(route: Route) -> Resolver {
+    Box::new(move |r: &OpenRequest| {
+        if r.ip != [0, 0, 0, 0] {
+            return None;
+        }
+        let (lobby, relay) = (*route.lock().unwrap())?;
+        match r.port {
+            LOBBY_PORT => Some(lobby),
+            RELAY_PORT => Some(relay),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(windows)]

@@ -94,6 +94,66 @@ static unsigned char ms_compat_id[64] __attribute__((aligned(64))) = {
 	0x00, 0x01, 'W', 'I', 'N', 'U', 'S', 'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
+/*
+ * Shared with PSP-Projector (two interfaces): WinUSB for both, so each PC app
+ * can open its own interface without a driver install.
+ */
+static unsigned char ms_compat_id_shared[64] __attribute__((aligned(64))) = {
+	/* header: dwLength=64, bcdVersion=0x0100, wIndex=4, bCount=2, 7 reserved */
+	0x40, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0,
+	0x00, 0x01, 'W', 'I', 'N', 'U', 'S', 'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0x01, 0x01, 'W', 'I', 'N', 'U', 'S', 'B', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+/*
+ * Shared mode: Microsoft OS Extended Properties, asked per interface, give each
+ * interface a DeviceInterfaceGUID. WinUSB on one interface of a composite device
+ * can only be opened through such a GUID. PSP-Projector's app looks for its own.
+ */
+#define GUID_PSPCONNECT "{3C7A1D58-6E2B-4F94-8B0D-7E5C9A1F2B64}"
+#define GUID_PROJECTOR  "{49D89562-EFF4-4CE7-8B19-5002D9D91B00}"
+
+static unsigned char ms_ext_prop[192] __attribute__((aligned(64)));
+
+static void put32(unsigned char *p, unsigned int v)
+{
+	p[0] = v & 0xFF;
+	p[1] = (v >> 8) & 0xFF;
+	p[2] = (v >> 16) & 0xFF;
+	p[3] = (v >> 24) & 0xFF;
+}
+
+/* ASCII to UTF-16LE with the terminating zero; returns the byte count. */
+static int put_utf16(unsigned char *p, const char *s)
+{
+	int n = 0;
+	do {
+		p[n++] = (unsigned char)*s;
+		p[n++] = 0;
+	} while (*s++);
+	return n;
+}
+
+/* One REG_SZ property, DeviceInterfaceGUID = guid. Returns the descriptor's length. */
+static int build_ext_prop(const char *guid)
+{
+	unsigned char *p = ms_ext_prop;
+	memset(ms_ext_prop, 0, sizeof(ms_ext_prop));
+	/* header: dwLength (below), bcdVersion 1.00, wIndex 5, wCount 1 */
+	p[4] = 0x00; p[5] = 0x01; p[6] = 0x05; p[7] = 0x00; p[8] = 0x01; p[9] = 0x00;
+	unsigned char *sec = p + 10;
+	put32(sec + 4, 1);                                  /* REG_SZ */
+	int name_len = put_utf16(sec + 10, "DeviceInterfaceGUID");
+	sec[8] = name_len & 0xFF;
+	sec[9] = name_len >> 8;
+	int data_len = put_utf16(sec + 10 + name_len + 4, guid);
+	put32(sec + 10 + name_len, data_len);
+	int sec_len = 10 + name_len + 4 + data_len;
+	put32(sec, sec_len);
+	put32(p, 10 + sec_len);
+	return 10 + sec_len;
+}
+
 /* ---- driver state ------------------------------------------------------ */
 
 static struct UsbEndpoint g_endp[3] = {
@@ -111,6 +171,7 @@ static struct UsbdDeviceReq g_tx_req;
 static struct UsbdDeviceReq g_ctrl_req;
 
 static int g_mode = USBLINK_MODE_PLAIN;
+static int g_shared = 0;
 
 extern struct UsbDriver g_driver;
 
@@ -128,7 +189,7 @@ static int ctrl_send(void *data, int len, int wLength)
 	if (len > wLength) {
 		len = wLength;
 	}
-	sceKernelDcacheWritebackRange(data, 64);
+	sceKernelDcacheWritebackRange(data, (len + 63) & ~63);
 	memset(&g_ctrl_req, 0, sizeof(g_ctrl_req));
 	g_ctrl_req.endp = &g_endp[0];
 	g_ctrl_req.data = data;
@@ -147,7 +208,18 @@ static int wcid_handle(struct DeviceRequest *req)
 	/* Vendor request for the Extended Compat ID descriptor */
 	if ((req->bmRequestType == 0xC0 || req->bmRequestType == 0xC1) &&
 	    req->bRequest == WCID_VENDOR_CODE && req->wIndex == 0x0004) {
+		if (g_shared) {
+			return ctrl_send(ms_compat_id_shared, 64, req->wLength);
+		}
 		return ctrl_send(ms_compat_id, 40, req->wLength);
+	}
+	/* Extended Properties for interface (wValue & 0xFF), shared mode only */
+	if (g_shared && (req->bmRequestType == 0xC1 || req->bmRequestType == 0xC0) &&
+	    req->bRequest == WCID_VENDOR_CODE && req->wIndex == 0x0005) {
+		/* PSP-Projector's function was up first, so it is normally interface 0. */
+		int ours = g_st.interface_number >= 0 ? g_st.interface_number : 1;
+		int len = build_ext_prop((req->wValue & 0xFF) == ours ? GUID_PSPCONNECT : GUID_PROJECTOR);
+		return ctrl_send(ms_ext_prop, len, req->wLength);
 	}
 	return 0;
 }
@@ -155,7 +227,7 @@ static int wcid_handle(struct DeviceRequest *req)
 static int cb_recvctl(int arg1, int arg2, struct DeviceRequest *req)
 {
 	int result = 0;
-	if (g_mode == USBLINK_MODE_WCID) {
+	if (g_mode == USBLINK_MODE_WCID || g_shared) {
 		result = wcid_handle(req);
 	}
 
@@ -181,6 +253,12 @@ static int cb_func28(int arg1, int arg2, int arg3)
 /* Called when the host sets our configuration. speed: 1 = full, 2 = high. */
 static int cb_attach(int speed, void *arg2, void *arg3)
 {
+	/* The bus driver numbers the interfaces of all started drivers. */
+	const int *intp = (const int *)&g_intp;
+	g_st.interface_number = intp[0];
+	g_st.interface_raw[0] = intp[0];
+	g_st.interface_raw[1] = intp[1];
+	g_st.interface_raw[2] = intp[2];
 	g_st.speed = speed;
 	g_st.attach_count++;
 	sceKernelSetEventFlag(g_ev, EV_ATTACH);
@@ -303,9 +381,13 @@ struct UsbDriver g_driver = {
 	NULL
 };
 
-void drv_configure(int mode, unsigned int bcd_device)
+void drv_configure(int mode, unsigned int bcd_device, int shared)
 {
 	g_mode = mode;
+	g_shared = shared;
+	if (shared) {
+		mode = USBLINK_MODE_WCID; /* answer the MS OS descriptor queries */
+	}
 	devdesc_hi.bcdDevice = bcd_device;
 	devdesc_full.bcdDevice = bcd_device;
 	/*
