@@ -29,6 +29,14 @@ closed, a small notice at the bottom of the screen tells of a new message.
 
 ![The menu: online, in a room, quitting, and the notice](docs/menu.png)
 
+The window on the PC shows the room's chat too, under the list of players, while a PSP is connected:
+what is written on this PSP and what the others in the room write. The app reads it out of the PSP's
+lobby connection, which passes through it anyway (`pc/app/src/chat.rs`), so it is the same for who
+hosts and who joins. A message reaches the players in the same room (ad hoc group), and only if the
+game server allows chat: the one PSP-Connect starts does since 0.2.1 (aemu's own setting is off, and
+the server then answers "Chat is disabled"). `python tools/chat_test.py` tries it with two pretended
+PSPs and the built game server; `PSP-Connect.exe --demo chat` shows the window with a sample chat.
+
 The menu is aemu's, in Raven Suite's look (`psp/aemu/atpro/raven/`): what the buttons do is unchanged.
 The PSP's graphics chip draws the veil over the game and every filled area, the processor only the
 lettering, so that a game keeps its speed while the menu is open. Two tests draw it without a PSP:

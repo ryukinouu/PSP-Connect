@@ -19,7 +19,10 @@ pub const STATUS_PORT: u16 = 8888;
 
 /// aemu_postoffice refuses a config with any key missing, so every key is written.
 /// Changes from upstream's config.json: loopback only (no firewall prompt, nobody
-/// else can reach it), no UDP (enet; not used by PSPs), a faster relay tick.
+/// else can reach it), no UDP (enet; not used by PSPs), a faster relay tick, and the chat
+/// of the in-game menu on (upstream has it off, for public servers: the server then answers
+/// every message with "Chat is disabled" and passes none on) with a shorter wait between
+/// two messages of one player.
 const CONFIG_JSON: &str = r#"{
     "target_tick_interval_ms":2,
     "target_tick_interval_idle_ms":100,
@@ -43,9 +46,9 @@ const CONFIG_JSON: &str = r#"{
     "adhocctl_timeout_ms":30000,
     "adhocctl_max_num_sessions":1000,
     "adhocctl_max_num_sessions_per_ip":16,
-    "adhocctl_chat_min_interval_ms":1000,
+    "adhocctl_chat_min_interval_ms":300,
     "adhocctl_chat_slow_down_message":"You are sending messages too often, please slow down :)",
-    "adhocctl_enable_chat":false,
+    "adhocctl_enable_chat":true,
     "adhocctl_chat_disabled_message":"Chat is disabled",
     "http_status_server_port":8888,
     "metadata_name":"PSP-Connect (this PC)",
@@ -358,5 +361,7 @@ mod tests {
         assert!(keys >= 30);
         assert!(CONFIG_JSON.contains(r#""ip_addr":"127.0.0.1""#));
         assert!(CONFIG_JSON.contains(r#""enable_enet":false"#));
+        // The in-game menu's chat: off, the server passes no message on
+        assert!(CONFIG_JSON.contains(r#""adhocctl_enable_chat":true"#));
     }
 }

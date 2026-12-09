@@ -227,7 +227,7 @@ static void save(const Picture * p, const char * folder, const char * name)
 
 static struct
 {
-	int lists, veils, fills;	// since the last look
+	int lists, veils, fills, area;	// since the last look (area: the pixels the GE was asked to fill)
 	u8 after[VIDEO_SIZE];		// video memory as the last list left it
 } ge;
 
@@ -295,6 +295,7 @@ int rs_test_ge_enqueue(const void * list, void * stall, int cbid, PspGeListArgs 
 					if(c[i].x < 0 || c[i].y < 0 || c[i + 1].x > 480 || c[i + 1].y > 272 || c[i].x >= c[i + 1].x || c[i].y >= c[i + 1].y)
 						fail("a rectangle that is empty or leaves the screen", "list");
 					if(blending) ge.veils++; else ge.fills++;
+					ge.area += (c[i + 1].x - c[i].x) * (c[i + 1].y - c[i].y);
 					for(y = c[i].y; y < c[i + 1].y && y < 272; y++)
 					{
 						for(x = c[i].x; x < c[i + 1].x && x < 480; x++)
@@ -412,16 +413,23 @@ static void shot(const char * name, int format, int scale, int notice)
 	canvas = canvas_of(&p);
 	game(&p, 0);
 	memcpy(before, video, VIDEO_SIZE);
-	memset(&ge, 0, sizeof(ge.lists) * 3);
+	memset(&ge, 0, sizeof(ge.lists) * 4);
 	if(notice) drawNotification(&canvas); else drawInfo(&canvas);
 	inked = pixels_changed(&p, ge.lists ? ge.after : before);
-	printf("%-22s %-4s x%d  %s  %d veil + %3d fills by the GE, %6d pixels by the processor\n", name, format_name[format], scale,
-		ge.lists ? "GE       " : "processor", ge.veils, ge.fills, inked);
+	printf("%-22s %-4s x%d  %s  %d veil + %3d fills by the GE (%4.1f screens), %6d pixels by the processor\n", name, format_name[format], scale,
+		ge.lists ? "GE       " : "processor", ge.veils, ge.fills, ge.area / (480.0 * 272.0), inked);
 	if(ge.lists > 1) fail("more than one list for one picture", name);
+	if(!notice && scale == 1 && !ge_busy && in_video_memory)
+	{
+		// The GE fills what it is asked to, pixel for pixel, also where it has filled before:
+		// on a PSP twelve screens of it took 3.3 ms of every picture the game showed.
+		if(ge.lists != 1) fail("the GE did not draw the menu (too many rectangles for its list?)", name);
+		if(ge.area > 480 * 272 * 5 / 2) fail("the GE is asked to fill more than two and a half screens", name);
+	}
 	guard(name);
 	// Asked again, and again: nothing may change
 	memcpy(before, video, VIDEO_SIZE);
-	memset(&ge, 0, sizeof(ge.lists) * 3);
+	memset(&ge, 0, sizeof(ge.lists) * 4);
 	for(i = 0; i < 3; i++) { if(notice) drawNotification(&canvas); else drawInfo(&canvas); }
 	if(memcmp(before, video, VIDEO_SIZE) != 0) fail("drawing again changed the picture", name);
 	if(ge.lists != 0) fail("drawing again went to the GE", name);
@@ -595,7 +603,7 @@ int main(int argc, char ** argv)
 	drawInfo(&canvas);
 	game(&p, 0);
 	memcpy(before, video, VIDEO_SIZE);
-	memset(&ge, 0, sizeof(ge.lists) * 3);
+	memset(&ge, 0, sizeof(ge.lists) * 4);
 	canvas = canvas_of(&p);
 	drawInfo(&canvas);
 	if(ge.lists != 0) fail("went to the GE again after its list could not be waited for", "21-plain");

@@ -1,5 +1,6 @@
 //! What the window says in each state: text only, so it is the same everywhere and testable.
 
+use pspconnect::chat::Who;
 use pspconnect::engine::{Memstick, Phase, Session, Status};
 use pspconnect::net::{Mode, NetStatus};
 use pspconnect::setup::{AppStatus, PluginState};
@@ -302,9 +303,30 @@ pub fn rows(st: &Status) -> Vec<Row> {
     rows
 }
 
+/// One line of the room's chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Said {
+    pub name: String,
+    pub text: String,
+    /// Written on this PSP.
+    pub own: bool,
+}
+
+/// The room's chat for the connected screen, oldest first.
+pub fn chat(st: &Status) -> Vec<Said> {
+    st.chat
+        .iter()
+        .map(|line| match &line.who {
+            Who::Me => Said { name: "You".into(), text: line.text.clone(), own: true },
+            Who::Player(name) => Said { name: name.clone(), text: line.text.clone(), own: false },
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pspconnect::chat::Line;
     use pspconnect::engine::{Game, Room};
     use pspconnect::net::{Hosting, Joined, Problem};
     use std::collections::VecDeque;
@@ -320,6 +342,7 @@ mod tests {
             status_page: Some("http://127.0.0.1:8888/".into()),
             server_log: None,
             games: Vec::new(),
+            chat: Vec::new(),
             notice: None,
             toasts: VecDeque::new(),
         }
@@ -387,6 +410,23 @@ mod tests {
         st.status_page = None;
         assert!(rows(&st).is_empty());
         assert!(connected_text(&s).1.starts_with("Playing"));
+    }
+
+    #[test]
+    fn chat_names_the_player_you() {
+        let mut st = status(Phase::Waiting { usb_mode: false });
+        assert!(chat(&st).is_empty());
+        st.chat = vec![
+            Line { who: Who::Player("NOVA".into()), text: "READY WHEN YOU ARE".into() },
+            Line { who: Who::Me, text: "GIVE ME A SEC".into() },
+        ];
+        assert_eq!(
+            chat(&st),
+            vec![
+                Said { name: "NOVA".into(), text: "READY WHEN YOU ARE".into(), own: false },
+                Said { name: "You".into(), text: "GIVE ME A SEC".into(), own: true },
+            ]
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use nusb::DeviceInfo;
 
+use crate::chat;
 use crate::console::say;
 use crate::driver::local_time;
 use crate::net::{self, Mode, Net, NetStatus, Problem};
@@ -152,6 +153,8 @@ pub struct Status {
     pub server_log: Option<PathBuf>,
     /// Who is playing on the server (the bundled server, or the host's).
     pub games: Vec<Game>,
+    /// The chat of the room the PSP is in, oldest first: the last lines since the PSP connected.
+    pub chat: Vec<chat::Line>,
     /// The last thing that went wrong, until the PSP connects again.
     pub notice: Option<String>,
     /// Short messages to show once.
@@ -194,6 +197,7 @@ impl Engine {
             status_page: None,
             server_log: None,
             games: Vec::new(),
+            chat: Vec::new(),
             notice: None,
             toasts: VecDeque::new(),
         }));
@@ -272,6 +276,8 @@ const TICK: Duration = Duration::from_millis(300);
 const MEMSTICK_RECHECK: Duration = Duration::from_secs(2);
 const ROOMS_RECHECK: Duration = Duration::from_secs(2);
 const ROUTE_RETRY: Duration = Duration::from_secs(5);
+/// How many lines of the chat are kept for the window.
+const CHAT_KEPT: usize = 200;
 
 fn kb(bytes: u64) -> String {
     format!("{} KB", bytes.div_ceil(1024))
@@ -659,10 +665,13 @@ impl Worker {
     /// One PSP connection: handshake, then relay until the link ends.
     fn session(&mut self, info: &DeviceInfo) {
         self.set_phase(Phase::Connecting);
+        // The lobby's chat, read along from the PSP's lobby connection
+        let (chat_tx, chat_rx) = mpsc::channel();
         let started = (|| -> Result<_> {
             let mut link = UsbLink::open(info)?;
             let hello = psp::hello(&mut link)?;
-            let relay = Relay::start(link, route_resolver(self.route.clone()))?;
+            let tap = chat::Reader::tap(chat_tx, LOBBY_PORT);
+            let relay = Relay::start(link, route_resolver(self.route.clone()), Some(tap))?;
             Ok((hello, relay))
         })();
         let (hello, relay) = match started {
@@ -688,6 +697,12 @@ impl Worker {
         say(&format!("{}  PSP connected ({}, {}).", local_time(), s.usb_speed, s.psp_build));
         self.set_notice(None);
         self.toast("PSP connected");
+        // (the PSP's own chat starts empty with each game, too)
+        self.update(|st| {
+            let had = !st.chat.is_empty();
+            st.chat.clear();
+            had
+        });
         self.set_phase(Phase::Connected(s.clone()));
 
         let mut shown = None;
@@ -709,6 +724,15 @@ impl Worker {
                 shown = Some(now);
             }
             self.set_phase(Phase::Connected(s.clone()));
+            let said: Vec<chat::Line> = chat_rx.try_iter().collect();
+            if !said.is_empty() {
+                self.update(|st| {
+                    st.chat.extend(said);
+                    let over = st.chat.len().saturating_sub(CHAT_KEPT);
+                    st.chat.drain(..over);
+                    true
+                });
+            }
             self.poll_rooms();
         }
         let st = relay.stats();

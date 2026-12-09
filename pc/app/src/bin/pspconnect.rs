@@ -340,7 +340,7 @@ fn session(info: &DeviceInfo, net: &mut Net) -> Result<()> {
     let h = psp::hello(&mut link)?;
     say!();
     say!("{}  PSP connected ({}, {}).", driver::local_time(), psp::speed_name(h.speed), h.build);
-    let relay = Relay::start(link, resolver)?;
+    let relay = Relay::start(link, resolver, None)?;
 
     let started = Instant::now();
     let mut shown = None;

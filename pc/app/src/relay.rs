@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use pspconnect_link::bridge::{Bridge, Event, Resolver, Stats};
+use pspconnect_link::bridge::{Bridge, Event, Resolver, Stats, Tap};
 use pspconnect_link::frame;
 
 use crate::usb::UsbLink;
@@ -32,7 +32,8 @@ fn bridge_frame(up: bool) -> Vec<u8> {
 impl Relay {
     /// Starts relaying and tells the PSP (FRAME_BRIDGE) that it may open connections.
     /// Do the HELLO first: the link's request/reply calls are not available after this.
-    pub fn start(link: UsbLink, resolve: Resolver) -> Result<Relay> {
+    /// `tap` reads along with the PSP's connections (the app shows the lobby's chat).
+    pub fn start(link: UsbLink, resolve: Resolver, tap: Option<Tap>) -> Result<Relay> {
         let (mut reader, mut writer) = link.split();
         let (etx, erx) = mpsc::channel::<Event>();
         let (otx, orx) = mpsc::channel::<Vec<u8>>();
@@ -74,9 +75,12 @@ impl Relay {
         }
 
         let sink_tx = otx.clone();
-        let bridge = Bridge::new(resolve, Box::new(move |b| {
+        let mut bridge = Bridge::new(resolve, Box::new(move |b| {
             let _ = sink_tx.send(b);
         }));
+        if let Some(tap) = tap {
+            bridge = bridge.with_tap(tap);
+        }
         let stats = bridge.stats();
         let bridge = {
             let etx = etx.clone();

@@ -4,6 +4,7 @@
 //! Used by `PSP-Connect` (the app window), `pspconnect` (the console app) and
 //! `pspconnect-usbtest` (the USB link test).
 
+pub mod chat;
 pub mod console;
 pub mod driver;
 pub mod engine;

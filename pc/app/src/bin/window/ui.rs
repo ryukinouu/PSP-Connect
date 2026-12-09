@@ -379,13 +379,35 @@ impl Painter<'_> {
         let Phase::Connected(s) = &st.phase else { return };
         let (title, body) = view::connected_text(s);
         let mut rows = view::rows(st);
+        let said = view::chat(st);
         let (x, w) = self.column();
         let title_h = self.height(&title, &self.f.title, w) + self.px(14.0);
         let body_h = self.height(&body, &self.f.body, w) + self.px(6.0);
         let (row_h, pad, gap) = (self.px(28.0), self.px(12.0), self.px(20.0));
+        let (left, right) = (x + pad + self.px(4.0), x + w - pad - self.px(4.0));
 
-        // As many rows as fit between the bar and the toasts.
-        let room = self.bottom - self.px(52.0) - self.px(46.0) - title_h - body_h - gap - 2.0 * pad;
+        // What is left for the two panels between the bar and the toasts.
+        let room = self.bottom - self.px(52.0) - self.px(46.0) - title_h - body_h;
+
+        // The room's chat: its newest lines, in at most half of that while players are listed too.
+        let (head_h, said_gap, said_name_w) = (self.px(26.0), self.px(5.0), self.px(104.0));
+        let said_w = (right - left - said_name_w).max(self.px(60.0));
+        let chat_room = if rows.is_empty() { room - gap } else { (room - 2.0 * gap) / 2.0 } - head_h - 2.0 * pad;
+        let mut lines = Vec::new();
+        let mut lines_h = 0.0;
+        for l in said.iter().rev() {
+            let h = self.height(&l.text, &self.f.note, said_w).max(self.px(18.0)) + said_gap;
+            if lines_h + h > chat_room {
+                break;
+            }
+            lines_h += h;
+            lines.push((l, h));
+        }
+        lines.reverse();
+        let chat_h = if lines.is_empty() { 0.0 } else { head_h + lines_h + 2.0 * pad };
+
+        // As many rows as fit in the rest.
+        let room = room - gap - 2.0 * pad - if chat_h > 0.0 { chat_h + gap } else { 0.0 };
         let fit = (room / row_h).floor().max(0.0) as usize;
         if rows.len() > fit {
             let more = rows.len() - fit.saturating_sub(1);
@@ -395,7 +417,10 @@ impl Painter<'_> {
             }
         }
         let panel_h = if rows.is_empty() { 0.0 } else { rows.len() as f32 * row_h + 2.0 * pad };
-        let total = title_h + body_h + if panel_h > 0.0 { gap + panel_h } else { 0.0 };
+        let total = title_h
+            + body_h
+            + if panel_h > 0.0 { gap + panel_h } else { 0.0 }
+            + if chat_h > 0.0 { gap + chat_h } else { 0.0 };
         let mut y = self.px(52.0).max((self.bottom - self.px(40.0) - total) / 2.0);
 
         self.color(WHITE, 0.96);
@@ -404,13 +429,11 @@ impl Painter<'_> {
         self.color(WHITE, 0.72);
         self.text(&body, &self.f.body, rect(x, y, x + w, y + body_h));
         y += body_h;
-        if panel_h <= 0.0 {
-            return;
+        if panel_h > 0.0 {
+            y += gap;
+            self.color(WHITE, 0.05);
+            self.round(rect(x, y, x + w, y + panel_h), self.px(8.0));
         }
-        y += gap;
-        self.color(WHITE, 0.05);
-        self.round(rect(x, y, x + w, y + panel_h), self.px(8.0));
-        let (left, right) = (x + pad + self.px(4.0), x + w - pad - self.px(4.0));
         let indent = left + self.px(14.0);
         let name_w = self.px(150.0).min((right - indent) * 0.4);
         let mut ry = y + pad;
@@ -440,6 +463,36 @@ impl Painter<'_> {
                 }
             }
             ry += row_h;
+        }
+        y += panel_h;
+        if chat_h <= 0.0 {
+            return;
+        }
+
+        y += gap;
+        self.color(WHITE, 0.05);
+        self.round(rect(x, y, x + w, y + chat_h), self.px(8.0));
+        let hint_w = self.px(230.0).min((right - left) * 0.6);
+        self.color(WHITE, 0.95);
+        self.text("Chat", &self.f.row_bold, rect(left, y + pad, right - hint_w, y + pad + head_h - self.px(4.0)));
+        self.color(WHITE, 0.42);
+        self.text(
+            "Written in the menu on the PSP (PS button)",
+            &self.f.row_right,
+            rect(right - hint_w, y + pad, right, y + pad + head_h - self.px(4.0)),
+        );
+        let mut ly = y + pad + head_h;
+        for (l, h) in &lines {
+            // (a name too long for its place is cut off, not wrapped)
+            if l.own {
+                self.color(BLUE_HOT, 1.0);
+            } else {
+                self.color(WHITE, 0.55);
+            }
+            self.text(&l.name, &self.f.note, rect(left, ly, left + said_name_w - self.px(10.0), ly + self.px(18.0)));
+            self.color(WHITE, 0.9);
+            self.text(&l.text, &self.f.note, rect(left + said_name_w, ly, right, ly + h));
+            ly += h;
         }
     }
 

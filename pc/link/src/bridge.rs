@@ -25,6 +25,24 @@ pub type Resolver = Box<dyn Fn(&OpenRequest) -> Option<SocketAddr> + Send>;
 /// Receives encoded frames for the PSP.
 pub type Sink = Box<dyn FnMut(Vec<u8>) + Send>;
 
+/// What happens on one connection, for a [`Tap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Passing<'a> {
+    /// The connection is made.
+    Opened,
+    /// Bytes the PSP sent, in the order it sent them.
+    FromPsp(&'a [u8]),
+    /// Bytes for the PSP, in the order they arrived.
+    ToPsp(&'a [u8]),
+    /// The connection is over (told once or more).
+    Closed,
+}
+
+/// Reads along with the PSP's connections without changing them: called with the connection's
+/// number (never used twice), the port the PSP asked for, and what happened. It runs in the
+/// bridge's own thread, so it has to be quick.
+pub type Tap = Box<dyn FnMut(u64, u16, Passing) + Send>;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Flush frames for the PSP once this much is batched.
 const BATCH: usize = 16 * 1024;
@@ -117,11 +135,24 @@ pub struct Bridge {
     chans: HashMap<u8, Chan>,
     next_conn: u64,
     stats: Arc<Mutex<Stats>>,
+    tap: Option<Tap>,
 }
 
 impl Bridge {
     pub fn new(resolve: Resolver, sink: Sink) -> Self {
-        Self { resolve, sink, out: Vec::new(), chans: HashMap::new(), next_conn: 1, stats: Arc::default() }
+        Self { resolve, sink, out: Vec::new(), chans: HashMap::new(), next_conn: 1, stats: Arc::default(), tap: None }
+    }
+
+    /// Has `tap` read along with every connection.
+    pub fn with_tap(mut self, tap: Tap) -> Self {
+        self.tap = Some(tap);
+        self
+    }
+
+    fn tell(&mut self, conn: u64, port: u16, what: Passing) {
+        if let Some(tap) = &mut self.tap {
+            tap(conn, port, what);
+        }
     }
 
     /// Live counters, readable while `run` is going.
@@ -180,8 +211,10 @@ impl Bridge {
     }
 
     fn drop_all(&mut self) {
-        for (_, mut c) in self.chans.drain() {
+        let chans: Vec<Chan> = self.chans.drain().map(|(_, c)| c).collect();
+        for mut c in chans {
             c.shut();
+            self.tell(c.conn, c.port, Passing::Closed);
         }
     }
 
@@ -192,20 +225,24 @@ impl Bridge {
             Event::LinkDown => self.drop_all(),
             Event::Connected { ch, conn, result } => self.on_connected(ch, conn, result, events_tx),
             Event::TcpData { ch, conn, data } => {
-                if let Some(c) = self.chans.get(&ch) {
-                    if c.conn == conn && !c.close_sent {
-                        self.stats.lock().unwrap().bytes_to_psp += data.len() as u64;
-                        self.emit(frame::FRAME_DATA, ch, &data);
-                    }
+                if let Some(port) = self.chans.get(&ch).filter(|c| c.conn == conn && !c.close_sent).map(|c| c.port) {
+                    self.stats.lock().unwrap().bytes_to_psp += data.len() as u64;
+                    self.tell(conn, port, Passing::ToPsp(&data));
+                    self.emit(frame::FRAME_DATA, ch, &data);
                 }
             }
             Event::TcpClosed { ch, conn, reason } => {
+                let mut closed = None;
                 if let Some(c) = self.chans.get_mut(&ch) {
                     if c.conn == conn && !c.close_sent {
                         c.close_sent = true;
                         c.window.close();
-                        self.emit(frame::FRAME_CLOSE, ch, &reason.to_le_bytes());
+                        closed = Some(c.port);
                     }
+                }
+                if let Some(port) = closed {
+                    self.emit(frame::FRAME_CLOSE, ch, &reason.to_le_bytes());
+                    self.tell(conn, port, Passing::Closed);
                 }
             }
             Event::Stop => return false,
@@ -225,14 +262,15 @@ impl Bridge {
         }
         match f.kind {
             frame::FRAME_OPEN => self.on_open(ch, &f.payload, events_tx),
-            frame::FRAME_DATA => match self.chans.get(&ch) {
-                Some(c) if c.open => {
+            frame::FRAME_DATA => match self.chans.get(&ch).filter(|c| c.open).map(|c| (c.conn, c.port)) {
+                Some((conn, port)) => {
                     self.stats.lock().unwrap().bytes_from_psp += f.payload.len() as u64;
-                    if let Some(w) = &c.writer {
+                    self.tell(conn, port, Passing::FromPsp(&f.payload));
+                    if let Some(w) = self.chans.get(&ch).and_then(|c| c.writer.as_ref()) {
                         let _ = w.send(f.payload);
                     }
                 }
-                _ => self.stats.lock().unwrap().protocol_errors += 1,
+                None => self.stats.lock().unwrap().protocol_errors += 1,
             },
             frame::FRAME_CREDIT => {
                 if let (Some(c), Some(n)) = (self.chans.get(&ch), frame::i32_payload(&f.payload)) {
@@ -242,6 +280,7 @@ impl Bridge {
             frame::FRAME_CLOSE => {
                 if let Some(mut c) = self.chans.remove(&ch) {
                     c.shut();
+                    self.tell(c.conn, c.port, Passing::Closed);
                 }
                 // Always confirmed, known channel or not: the PSP frees the id on this reply.
                 self.emit(frame::FRAME_CLOSE | frame::FRAME_REPLY, ch, &[]);
@@ -256,6 +295,7 @@ impl Bridge {
             // The PSP reused an id without closing it: it has forgotten the old connection.
             self.stats.lock().unwrap().protocol_errors += 1;
             old.shut();
+            self.tell(old.conn, old.port, Passing::Closed);
         }
         let req = OpenRequest::parse(payload).filter(|r| r.proto == frame::PROTO_TCP);
         let target = req.as_ref().and_then(|r| (self.resolve)(r));
@@ -304,6 +344,8 @@ impl Bridge {
         c.open = true;
         c.writer = Some(wtx);
         let window = c.window.clone();
+        let port = c.port;
+        self.tell(conn, port, Passing::Opened);
 
         let tx = events_tx.clone();
         thread::spawn(move || tcp_reader(ch, conn, read_half, window, tx));
@@ -526,6 +568,44 @@ mod tests {
         }
         assert_eq!(got.len(), total);
         assert!(got.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+    }
+
+    #[test]
+    fn a_tap_reads_along() {
+        let port = echo_server();
+        let (etx, erx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
+        let (seen_tx, seen) = mpsc::channel::<(u64, u16, String)>();
+        let bridge = Bridge::new(localhost(), Box::new(move |b| {
+            let _ = otx.send(b);
+        }))
+        .with_tap(Box::new(move |conn, port, what| {
+            let what = match what {
+                Passing::Opened => "opened".to_string(),
+                Passing::FromPsp(b) => format!("from {}", String::from_utf8_lossy(b)),
+                Passing::ToPsp(b) => format!("to {}", String::from_utf8_lossy(b)),
+                Passing::Closed => "closed".to_string(),
+            };
+            let _ = seen_tx.send((conn, port, what));
+        }));
+        let etx2 = etx.clone();
+        thread::spawn(move || bridge.run(erx, etx2));
+        let mut psp = FakePsp { events: etx, out: orx, decoder: Decoder::new(), pending: Vec::new() };
+
+        psp.open(4, port);
+        psp.expect(frame::FRAME_OPEN | frame::FRAME_REPLY, 4);
+        psp.send(frame::FRAME_DATA, 4, b"ping");
+        let (data, _) = psp.read_data(4, 4);
+        assert_eq!(data, b"ping");
+        psp.send(frame::FRAME_CLOSE, 4, &0i32.to_le_bytes());
+        psp.expect(frame::FRAME_CLOSE | frame::FRAME_REPLY, 4);
+
+        let next = || seen.recv_timeout(Duration::from_secs(5)).expect("the tap was not told");
+        let (conn, p, what) = next();
+        assert_eq!((p, what.as_str()), (port, "opened"));
+        assert_eq!(next(), (conn, port, "from ping".to_string()));
+        assert_eq!(next(), (conn, port, "to ping".to_string()));
+        assert_eq!(next(), (conn, port, "closed".to_string()));
     }
 
     #[test]

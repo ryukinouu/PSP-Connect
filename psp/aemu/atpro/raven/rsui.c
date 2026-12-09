@@ -72,6 +72,8 @@ static int ge_found(void)
 }
 
 // (a test looks for itself)
+static unsigned int ge_log_lines = 0;
+
 static void ge_log(const char * text, u32 a, u32 b, u32 c)
 {
 	(void)text; (void)a; (void)b; (void)c;
@@ -116,6 +118,8 @@ static void cache_write_all(const void * memory, unsigned int size)
 // none between handing a list to the GE and seeing it done.
 static int ge_log_left = 40;
 static int ge_log_misses = 0;
+// How many lines were tried: a picture during which one was written took that much longer
+static unsigned int ge_log_lines = 0;
 
 static void ge_log(const char * text, u32 a, u32 b, u32 c)
 {
@@ -124,6 +128,7 @@ static void ge_log(const char * text, u32 a, u32 b, u32 c)
 	int file;
 	if(ge_log_left <= 0) return;
 	ge_log_left--;
+	ge_log_lines++;
 	k1 = pspSdkSetK1(0);
 	file = sceIoOpen("ms0:/pspconnect-menu.log", PSP_O_WRONLY | PSP_O_APPEND, 0777);
 	if(file < 0)
@@ -222,7 +227,7 @@ typedef struct GeCorner
 
 #define GE_VEILS 16
 // (the fullest screen of the menu has some 200)
-#define GE_FILLS 288
+#define GE_FILLS 512
 // Commands in a list
 #define GE_LIST 48
 
@@ -239,6 +244,8 @@ static int ge_full = 0;
 
 // After a list that was not seen to finish, the GE is left alone
 static int ge_never = 0;
+// How long the GE took for the last list, in microseconds (0: there was none)
+static u32 ge_took = 0;
 
 // How long a list may take before it is given up, in microseconds (it takes under a thousand)
 #define GE_PATIENCE 20000
@@ -351,6 +358,7 @@ int rs_ge_begin(RsScreen * screen)
 {
 	u32 k1;
 	int state;
+	ge_took = 0;
 	if(ge_never) return -1;
 	// A picture as the GE draws them: in video memory, of the screen's size
 	if(screen->scale != 1 || screen->width != RS_WIDTH || screen->height != RS_HEIGHT)
@@ -446,8 +454,8 @@ int rs_ge_end(RsScreen * screen)
 	*list++ = GE(GE_FINISH, 0);
 	*list++ = GE(GE_END, 0);
 
-	// The first few lists are told about, before and after: never while one runs
-	tell = (told < 4);
+	// The first lists are told about, before and after: never while one runs
+	tell = (told < 2);
 	if(tell)
 	{
 		told++;
@@ -494,12 +502,23 @@ int rs_ge_end(RsScreen * screen)
 		return -1;
 	}
 	if(tell) ge_log("list: done; id, looks, microseconds", id, looks, took);
+	ge_took = took;
 	return 1;
+}
+
+u32 rs_ge_took(void)
+{
+	return ge_took;
 }
 
 void rs_log(const char * text, u32 a, u32 b, u32 c)
 {
 	ge_log(text, a, b, c);
+}
+
+unsigned int rs_log_lines(void)
+{
+	return ge_log_lines;
 }
 
 // ---- pixels, by the processor ----
@@ -631,7 +650,7 @@ void rs_veil(RsScreen * screen, int x, int y, int w, int h)
 static void box(RsScreen * screen, int x, int y, int w, int h, int radius, u32 color, u32 under, int hollow)
 {
 	const unsigned char * corner;
-	int i, j, last = -1;
+	int i, j, last = -1, from = 0;
 	if(w <= 0 || h <= 0) return;
 	if(radius > RS_MAX_RADIUS) radius = RS_MAX_RADIUS;
 	if(radius * 2 > w) radius = w / 2;
@@ -658,10 +677,17 @@ static void box(RsScreen * screen, int x, int y, int w, int h, int radius, u32 c
 		}
 		if(screen->pass == RS_PASS_FILL)
 		{
-			// For the GE, drawing over what is drawn costs nothing: one rectangle from
-			// this row to its twin at the bottom, where the row is wider than the last.
-			if(full != last) rs_fill(screen, x + full, y + j, w - 2 * full, h - 2 * j, color);
-			last = full;
+			// For the GE, rows of one width are one strip, with its twin at the bottom
+			if(full != last)
+			{
+				if(last >= 0)
+				{
+					rs_fill(screen, x + last, y + from, w - 2 * last, j - from, color);
+					rs_fill(screen, x + last, y + h - j, w - 2 * last, j - from, color);
+				}
+				last = full;
+				from = j;
+			}
 		}
 		else
 		{
@@ -671,15 +697,34 @@ static void box(RsScreen * screen, int x, int y, int w, int h, int radius, u32 c
 	}
 	if(screen->pass == RS_PASS_FILL)
 	{
-		if(last != 0) rs_fill(screen, x, y + radius, w, h - 2 * radius, color);
+		// (the last strips: as wide as the box, they are one with what lies between)
+		if(last > 0)
+		{
+			rs_fill(screen, x + last, y + from, w - 2 * last, radius - from, color);
+			rs_fill(screen, x + last, y + h - radius, w - 2 * last, radius - from, color);
+			from = radius;
+		}
+		if(!hollow)
+		{
+			rs_fill(screen, x, y + from, w, h - 2 * from, color);
+			return;
+		}
+		if(last == 0)
+		{
+			rs_fill(screen, x, y + from, w, radius - from, color);
+			rs_fill(screen, x, y + h - radius, w, radius - from, color);
+		}
 	}
-	else if(hollow)
+	else if(!hollow)
 	{
-		// The processor writes no pixel twice that it can help
-		rs_fill(screen, x, y + radius, 1, h - 2 * radius, color);
-		rs_fill(screen, x + w - 1, y + radius, 1, h - 2 * radius, color);
+		rs_fill(screen, x, y + radius, w, h - 2 * radius, color);
+		return;
 	}
-	else rs_fill(screen, x, y + radius, w, h - 2 * radius, color);
+	// Only the rim is needed: no pixel is written twice that can be helped. The processor takes
+	// its time for each, and so does the GE: it fills what it is asked to, also where something
+	// was filled before (a panel painted over row by row took it milliseconds on a PSP).
+	rs_fill(screen, x, y + radius, 1, h - 2 * radius, color);
+	rs_fill(screen, x + w - 1, y + radius, 1, h - 2 * radius, color);
 }
 
 void rs_box(RsScreen * screen, int x, int y, int w, int h, int radius, u32 color, u32 under)

@@ -83,7 +83,7 @@ pub fn run(link: UsbLink, timeout: Duration) -> Result<StreamResult> {
     let resolve = Box::new(|r: &OpenRequest| {
         (r.ip == [127, 0, 0, 1]).then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, r.port)))
     });
-    let relay = Relay::start(link, resolve)?;
+    let relay = Relay::start(link, resolve, None)?;
     let report = report_rx.recv_timeout(timeout);
     // Let the PSP's last CLOSE get its confirmation before the relay stops.
     thread::sleep(Duration::from_millis(500));

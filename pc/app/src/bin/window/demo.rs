@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use pspconnect::chat::{Line, Who};
 use pspconnect::engine::{Game, Memstick, Phase, Room, Session, Status};
 use pspconnect::net::{Hosting, Joined, Mode, NetStatus, Problem, HOST_PORT};
 use pspconnect::setup::{AppStatus, PluginState};
 use pspconnect_tunnel::code::JoinCode;
 
 pub const SCREENS: &str =
-    "waiting, usb, setup, ready, driver, busy, server, connected, players, host, host-warning, join, joining, refused, code";
+    "waiting, usb, setup, ready, driver, busy, server, connected, players, chat, host, host-warning, join, joining, refused, code";
 
 /// A demo screen.
 pub struct Demo {
@@ -70,6 +71,7 @@ pub fn status(screen: &str) -> Option<Demo> {
     };
     let mut toast = None;
     let mut games = Vec::new();
+    let mut chat = Vec::new();
     let mut notice = None;
     let mut mode = Mode::Local;
     let mut net = NetStatus::Local;
@@ -119,6 +121,22 @@ pub fn status(screen: &str) -> Option<Demo> {
                 },
             ];
             Phase::Connected(session(true, 2))
+        }
+        "chat" => {
+            mode = Mode::Host { upnp: true };
+            net = hosting(vec![("Sam".into(), 81)], None);
+            games = vec![blazblue()];
+            let said = |name: &str, text: &str| Line {
+                who: if name.is_empty() { Who::Me } else { Who::Player(name.into()) },
+                text: text.into(),
+            };
+            chat = vec![
+                said("SAM", "READY WHEN YOU ARE"),
+                said("", "GIVE ME A SEC"),
+                said("SAM", "I WILL PICK THE STAGE THIS TIME. SAME RULES AS YESTERDAY, BEST OF FIVE?"),
+                said("", "OK \u{2665}"),
+            ];
+            Phase::Connected(session(true, 1))
         }
         "host" => {
             toast = Some("Sam joined your game");
@@ -179,6 +197,7 @@ pub fn status(screen: &str) -> Option<Demo> {
             status_page: Some("http://127.0.0.1:8888/".into()),
             server_log: None,
             games,
+            chat,
             notice,
             toasts: VecDeque::new(),
         },

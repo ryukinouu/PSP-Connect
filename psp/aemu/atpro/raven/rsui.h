@@ -24,8 +24,9 @@
 // Who draws. Writing video memory from the processor is slow on a PSP (some tens of
 // nanoseconds for each pixel, so a full screen costs most of a frame), and a menu that covers
 // the screen would slow the game down. So the big, flat things (the veil, the panels, every
-// filled box) are handed to the PSP's graphics chip, the GE, which does them in two to three
-// milliseconds (measured on a PSP-3000: 1.9 ms out of a room, 3.3 ms in one, with its letters),
+// filled box) are handed to the PSP's graphics chip, the GE, which does them in about a
+// millisecond (measured on a PSP-3000: 0.7 ms out of a room; while every panel was still painted
+// several times over, that was 1.9 ms, and 3.3 ms in a room),
 // and the processor only adds what is small: the lettering, the signs and the soft pixels of
 // round corners. That takes two passes over the same drawing code:
 //
@@ -141,12 +142,14 @@ int rs_open(RsScreen * screen, const CANVAS * canvas);
 
 // The block of the game's memory for what the GE reads: RS_GE_MEMORY bytes, starting on a
 // line of the processor's cache (a multiple of 64). Given once, when the game starts.
-#define RS_GE_MEMORY 10240
+#define RS_GE_MEMORY 16384
 void rs_ge_memory(void * memory, unsigned int size);
 
 // A line for the menu's log, with three numbers (see ge_log in rsui.c: written only if
 // ms0:/pspconnect-menu.log is there already, and only the first few).
 void rs_log(const char * text, u32 a, u32 b, u32 c);
+// How many lines were written so far (writing one takes long: what is timed leaves those out)
+unsigned int rs_log_lines(void);
 
 // Starts collecting the fills for the GE. 0 if the GE cannot draw them now (it is busy with
 // the game's), -1 if it cannot draw on this picture at all: then the processor can draw
@@ -157,6 +160,9 @@ int rs_ge_begin(RsScreen * screen);
 // follow. 0: nothing was drawn (draw everything with the processor). -1: it was not seen to
 // finish: leave this picture alone (and the GE is not used again).
 int rs_ge_end(RsScreen * screen);
+
+// How long the GE took for the last picture, in microseconds (0 if it drew nothing)
+u32 rs_ge_took(void);
 
 // The veil: the game's picture, darkened, as the backdrop of the menu.
 void rs_veil(RsScreen * screen, int x, int y, int w, int h);

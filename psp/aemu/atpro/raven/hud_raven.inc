@@ -145,9 +145,13 @@ extern int is_cpu_intr_enable(void);
 
 // For the menu's log (rs_log): how the menu was drawn while it was open, and how many of its
 // first pictures have been told about
-enum { RAVEN_BY_GE, RAVEN_BY_PROCESSOR, RAVEN_BY_AEMU, RAVEN_WAYS };
+enum { RAVEN_BY_GE, RAVEN_BY_PROCESSOR, RAVEN_BY_AEMU, RAVEN_MISSED, RAVEN_WAYS };
 static unsigned int raven_count[RAVEN_WAYS];
 static int raven_told = 0;
+// ... and what its pictures took, in microseconds: how many were timed, all of them together,
+// the longest; the GE's part of that together, and its longest
+enum { TIME_PICTURES, TIME_SUM, TIME_LONGEST, TIME_GE_SUM, TIME_GE_LONGEST, TIME_FIGURES };
+static u32 raven_time[TIME_FIGURES];
 
 static u32 raven_stamp_add(u32 stamp, u32 value)
 {
@@ -480,7 +484,8 @@ void drawInfo(CANVAS * canvas)
 	RavenView view;
 	ScePspDateTime local_time;
 	RavenDrawn * drawn = NULL;
-	u32 stamp = 2166136261u, k1;
+	u32 stamp = 2166136261u, k1, began;
+	unsigned int lines;
 	int was, i;
 
 	// Not in an interrupt: there aemu's menu is drawn, which is a few letters. And then for as
@@ -498,6 +503,8 @@ void drawInfo(CANVAS * canvas)
 	showservernotification = 0;
 
 	if(!rs_open(&screen, canvas)) return;
+	began = (u32)sceKernelGetSystemTimeWide();
+	lines = rs_log_lines();
 
 	// The battery, every five seconds
 	if((sceKernelGetSystemTimeWide() - lastbatteryquery) > 5000000)
@@ -574,7 +581,11 @@ void drawInfo(CANVAS * canvas)
 			}
 		}
 		if(taken > 0) raven_misses = 0;
-		else if(taken == 0 && ++raven_misses < RAVEN_PATIENCE) return;
+		else if(taken == 0 && ++raven_misses < RAVEN_PATIENCE)
+		{
+			raven_count[RAVEN_MISSED]++;
+			return;
+		}
 		else raven_processor = 1;
 	}
 	// The lettering, or all of it
@@ -582,7 +593,7 @@ void drawInfo(CANVAS * canvas)
 
 	raven_marks(&screen, view.layout, 1);
 	raven_count[raven_processor ? RAVEN_BY_PROCESSOR : RAVEN_BY_GE]++;
-	if(raven_told < 4)
+	if(raven_told < 2)
 	{
 		raven_told++;
 		rs_log("menu: drawn; by the processor, layout, state", raven_processor, view.layout, view.state);
@@ -594,6 +605,16 @@ void drawInfo(CANVAS * canvas)
 		drawn->pixels = screen.pixels;
 	}
 	drawn->stamp = stamp;
+
+	if(rs_log_lines() == lines)
+	{
+		u32 all = (u32)sceKernelGetSystemTimeWide() - began, ge = raven_processor ? 0 : rs_ge_took();
+		raven_time[TIME_PICTURES]++;
+		raven_time[TIME_SUM] += all;
+		if(all > raven_time[TIME_LONGEST]) raven_time[TIME_LONGEST] = all;
+		raven_time[TIME_GE_SUM] += ge;
+		if(ge > raven_time[TIME_GE_LONGEST]) raven_time[TIME_GE_LONGEST] = ge;
+	}
 }
 
 // Paint Notification Overlay
@@ -616,6 +637,12 @@ void drawNotification(CANVAS * canvas)
 	if(raven_count[RAVEN_BY_GE] | raven_count[RAVEN_BY_PROCESSOR] | raven_count[RAVEN_BY_AEMU])
 	{
 		rs_log("menu: closed; pictures by the GE, the processor, as aemu's", raven_count[RAVEN_BY_GE], raven_count[RAVEN_BY_PROCESSOR], raven_count[RAVEN_BY_AEMU]);
+		if(raven_time[TIME_PICTURES] != 0)
+		{
+			rs_log("menu: time; pictures, average us, longest us", raven_time[TIME_PICTURES], raven_time[TIME_SUM] / raven_time[TIME_PICTURES], raven_time[TIME_LONGEST]);
+			rs_log("menu: GE; missed, average us, longest us", raven_count[RAVEN_MISSED], raven_time[TIME_GE_SUM] / raven_time[TIME_PICTURES], raven_time[TIME_GE_LONGEST]);
+		}
+		memset(raven_time, 0, sizeof(raven_time));
 		memset(raven_count, 0, sizeof(raven_count));
 	}
 	if(!showservernotification && !shownotification) return;
