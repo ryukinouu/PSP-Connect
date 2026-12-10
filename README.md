@@ -5,7 +5,8 @@ Each PSP connects to its owner's PC by USB; the PSP-Connect PC app does the netw
 [aemu](https://github.com/Kethen/aemu) (relay mode) for ARK-4. Part of Raven Suite.
 
 Status: Phase 4 built: one PC hosts, friends join over the internet with a join code (QUIC, router
-support with UPnP), or with one click from an invite (friends and invites since 0.4.0). Tested on one PC; next: the test with a friend's PC.
+support with UPnP), or with one click from an invite (friends and invites since 0.4.0). Tested with a
+friend's PC: hosting, joining, friends and invites (2026-12-10).
 Runs next to PSP-Projector (0.3.0 or newer): both share the PSP's USB port.
 
 ## Build
@@ -99,6 +100,34 @@ Neither test knows a real PSP's memory rules (the graphics chip may not read the
 so its commands lie in a small block of the game's). On a PSP, an empty file `pspconnect-menu.log`
 in the memory stick's root gets a few lines written into it about the menu's first pictures in each
 game: how they were drawn and how long the graphics chip took.
+
+## Playing with PPSSPP
+
+PPSSPP (1.20.1 or newer) plays in the same rooms as a PSP. PSP-Connect's game server is on the PC at
+`127.0.0.1`, and PPSSPP connects to it in relay mode, as the PSP does through the cable. That works
+next to a PSP on the same PC (**Play on this PC only**), on the PC that hosts, and on a friend's PC with
+no PSP: there PSP-Connect joins the game (with the join code or an invite) and passes ports 27312 and
+27313 on `127.0.0.1` through to the host.
+
+In PPSSPP, Settings → Networking:
+
+| Setting | Value |
+|---|---|
+| Enable networking/WLAN | On |
+| Ad hoc server address | **Add server**: `127.0.0.1`, with **Relay server mode** checked |
+| Try to use server-provided packet relay | Auto |
+| Enable built-in ad hoc server | **On** |
+| Enable UPnP | Off |
+| Port offset | 10000 (what PSP-Connect's PSP files use) |
+
+Start PSP-Connect first (and join, on a friend's PC), then the game in PPSSPP. PPSSPP does not use a
+server at its own address unless its built-in server is on; with it on, PPSSPP first looks for a
+server on port 27312, finds PSP-Connect's and uses that instead of starting its own. Started the other
+way round, PPSSPP's own server holds the port: PSP-Connect then says port 27312 is in use (or, when
+joining, takes other ports that PPSSPP does not look at), and games in PPSSPP show "failed to restore
+default network settings".
+
+Tried with BlazBlue: Continuum Shift II, PPSSPP 1.20.4 against a PSP-3000 on the same PC.
 
 ## License
 
