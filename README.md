@@ -5,7 +5,7 @@ Each PSP connects to its owner's PC by USB; the PSP-Connect PC app does the netw
 [aemu](https://github.com/Kethen/aemu) (relay mode) for ARK-4. Part of Raven Suite.
 
 Status: Phase 4 built: one PC hosts, friends join over the internet with a join code (QUIC, router
-support with UPnP), or with one click from an invite (friends and invites since 0.3.0). Tested on one PC; next: the test with a friend's PC.
+support with UPnP), or with one click from an invite (friends and invites since 0.4.0). Tested on one PC; next: the test with a friend's PC.
 Runs next to PSP-Projector (0.3.0 or newer): both share the PSP's USB port.
 
 ## Build
@@ -26,25 +26,39 @@ The Friends page (the people button at the top right) gives this PC a **friend c
 are switched on with a name. It lists your friends, who is online and what their PSP plays, with
 **Invite** next to each one while you host: the invite takes your join code to them, and they join
 with one click on the banner it shows. A friend who hosts can be asked for an invite (**Ask to join**).
-A friend request, an invite or an ask also flashes the window's taskbar button.
+An invite, an ask or a new friend also flashes the window's taskbar button. Friends add each other:
+each adds the other's friend code, and they are friends once both have.
 
-Adding friends and inviting them is **Raven Suite Pro** (`connect.friends`, read from the hub's
-entitlement as Raven Suite's `docs/entitlement.md` says, in `pc/app/src/pro.rs`). Everything else is
-free, so the friends a supporter adds need no Pro: they accept, see their friends online, join from an
-invite and ask for one.
+Adding a friend first and inviting friends is **Raven Suite Pro** (`connect.friends`, read from the
+hub's entitlement as Raven Suite's `docs/entitlement.md` says, in `pc/app/src/pro.rs`). Everything else
+is free: adding back someone who added you, seeing friends online, joining an invite and asking for one.
 
-It goes through Raven Suite's friends service (a Cloudflare Worker; its contract is Raven Suite's
-`docs/friends.md`), and only once friends are switched on. Each PC has an Ed25519 key in
-`%LOCALAPPDATA%\PSP-Connect\friends-key.txt` that signs its requests; the friend code is made from
-it. While the app runs it tells the service every half minute or so that it is online, with its name,
-the game (the product code the PSP logs in to the lobby with, named as the game server names it) and
-whether it hosts. The service keeps the friend lists; who is online and the invites only in memory.
-**Remove your friend code** in the menu takes the PC out of the service. The game's own traffic never
-goes through it.
+There is no server. Friends find each other through BitTorrent's Mainline DHT, the public network of
+millions of computers that keeps small signed records (BEP 44, at most 1000 bytes, forgotten after
+about two hours unless published again), and only once friends are switched on. Each PC has an Ed25519
+key in `%LOCALAPPDATA%\PSP-Connect\friends-key.txt`; the friend code is the public key itself
+(`PSPF-` and 55 letters and digits, with a check), so it is all a friend needs. Each PC keeps two kinds
+of record in the DHT, both signed by its key:
 
-`pc/app/src/friends.rs` is the client and its thread, `pc/app/src/bin/window/friends_view.rs` what
-the page says. Its tests run against a stand-in service, and one (ignored unless asked for) against a
-copy of the real one: `node tools/serve.mjs` in Raven Suite's `friends-service` prints what to set.
+- **Presence** (published every minute while the app runs): the name friends see, the game (the
+  product code the PSP logs in to the lobby with, named as the game server names it), whether it
+  hosts, the time, and the invites and asks it sends. It is sealed (ChaCha20-Poly1305) with a *circle
+  key* that only its friends have. An invite carries the join code sealed again for that friend alone.
+- **One record per friend it added**, under a name only the two can work out: the circle key, sealed
+  with the key the two share (X25519 of their two keys). Finding the other's record is how a PC knows
+  it was added.
+
+A PC reads its friends' presence every 10 seconds while they are online (2 minutes while they are
+not): an invite arrives in about 5 to 15 seconds. Removing a friend makes a new circle key, which the
+other friends get in their records, so the one removed can no longer read the PC's presence. With no
+server to ask, the app checks the Pro entitlement itself. **Remove your friend code** in the menu
+deletes the key. The game's own traffic never goes through the DHT.
+
+`pc/app/src/friends.rs` is the records and its thread, `pc/app/src/bin/window/friends_view.rs` what
+the page says. Its tests run with records in memory and through a test DHT on the PC; two (ignored
+unless asked for) go through the real DHT: `cargo test -p pspconnect --lib -- --ignored real_dht
+--nocapture` (on this PC: a record published in about 2 seconds and read in 2.3; two PCs friends in
+19 seconds, an invite across in 7 with the test's quicker reading).
 
 ![The Friends page while hosting](docs/friends.png)
 

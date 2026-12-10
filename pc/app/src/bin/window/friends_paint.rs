@@ -96,9 +96,11 @@ impl Painter<'_> {
                 y += line_h;
                 let (bh, code_h) = (self.px(32.0), self.px(38.0));
                 let by = y + (code_h - bh) / 2.0;
-                let code_w = self.width(code, &self.f.code) + self.px(14.0);
+                // The code is long (it is the key itself): its start, and Copy for all of it.
+                let shown = pspconnect::friends::short_code(code);
+                let code_w = self.width(&shown, &self.f.code) + self.px(14.0);
                 self.color(WHITE, 0.98);
-                self.text(code, &self.f.code, rect(x, y, x + code_w, y + code_h));
+                self.text(&shown, &self.f.code, rect(x, y, x + code_w, y + code_h));
                 self.small_button(Hit::FriendCopy, "Copy", rect(x + code_w, by, x + code_w + self.px(72.0), by + bh), false);
                 let add_w = self.px(if *add_locked { 168.0 } else { 132.0 });
                 let add_label = if *add_locked { "Add a friend  \u{00B7}  Pro" } else { "Add a friend" };
@@ -257,22 +259,15 @@ pub fn clicked(hwnd: HWND, id: Hit) {
                 Act::Invite => {
                     with_app(|a| {
                         if let Some(join) = friends_view::join_code(&a.st) {
-                            let game = friends_view::playing(&a.st);
-                            a.friends_do(Do::Invite { code, join, game });
+                            a.friends_do(Do::Invite { code, join });
                         }
                     });
                 }
                 Act::Ask => {
                     with_app(|a| a.friends_do(Do::Ask(code)));
                 }
-                Act::Accept => {
-                    with_app(|a| a.friends_do(Do::Answer { code, accept: true }));
-                }
-                Act::Decline => {
-                    with_app(|a| a.friends_do(Do::Answer { code, accept: false }));
-                }
                 Act::Cancel => {
-                    if message(Some(hwnd), &format!("Take back your friend request to {name}?"), "Friends", MB_YESNO | MB_ICONQUESTION) {
+                    if message(Some(hwnd), &format!("Take {name} off your list? They can still add you."), "Friends", MB_YESNO | MB_ICONQUESTION) {
                         with_app(|a| a.friends_do(Do::Remove(code)));
                     }
                 }
@@ -286,7 +281,7 @@ pub fn clicked(hwnd: HWND, id: Hit) {
             let chosen = unsafe {
                 let _ = ClientToScreen(hwnd, &mut p);
                 let Ok(menu) = CreatePopupMenu() else { return };
-                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(code.as_str()));
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(pspconnect::friends::short_code(code)));
                 let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(format!("Remove {name} from friends\u{2026}")));
                 let _ = SetForegroundWindow(hwnd);
                 let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0;
@@ -296,7 +291,7 @@ pub fn clicked(hwnd: HWND, id: Hit) {
             if chosen == 1
                 && message(
                     Some(hwnd),
-                    &format!("Remove {name} from your friends? You stop seeing each other online. To be friends again, one of you adds the other again."),
+                    &format!("Remove {name} from your friends? They stop seeing you online and can no longer be invited. To be friends again, you both add each other again."),
                     "Friends",
                     MB_YESNO | MB_ICONQUESTION,
                 )
@@ -321,8 +316,7 @@ pub fn clicked(hwnd: HWND, id: Hit) {
                 let from = from.clone();
                 with_app(|a| {
                     if let Some(join) = friends_view::join_code(&a.st) {
-                        let game = friends_view::playing(&a.st);
-                        a.friends_do(Do::Invite { code: from, join, game });
+                        a.friends_do(Do::Invite { code: from, join });
                     }
                 });
             }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use pspconnect::chat::{Line, Who};
 use pspconnect::engine::{Game, Memstick, Phase, Room, Session, Status};
-use pspconnect::friends::{Ask, Friend, Invite, Me, Person, Status as Friends, Synced};
+use pspconnect::friends::{Ask, Friend, Identity, Invite, Me, Person, Status as Friends, Synced};
 use pspconnect::net::{Hosting, Joined, Mode, NetStatus, Problem, HOST_PORT};
 use pspconnect::setup::{AppStatus, PluginState};
 use pspconnect_tunnel::code::JoinCode;
@@ -28,10 +28,15 @@ pub struct Demo {
 }
 
 /// Friends as a supporter with a few friends sees them (`pro`), or a friend without Pro.
+/// A made-up friend code: the code of a key from `n`.
+fn code(n: u8) -> String {
+    Identity::from_seed(&[n; 32]).code()
+}
+
 fn friends(pro: bool) -> Friends {
     let now = pspconnect::pro::now();
-    let friend = |name: &str, code: &str, online: bool, game: Option<&str>, hosting: bool, seen: u64| Friend {
-        code: code.into(),
+    let friend = |name: &str, n: u8, online: bool, game: Option<&str>, hosting: bool, seen: u64| Friend {
+        code: code(n),
         name: name.into(),
         online,
         game: game.map(str::to_string),
@@ -41,23 +46,22 @@ fn friends(pro: bool) -> Friends {
     Friends {
         on: true,
         name: if pro { "Mahir".into() } else { "Sam".into() },
-        code: Some(if pro { "K7Q2M-9XDAB" } else { "4FJ8R-20MZQ" }.into()),
+        code: Some(code(if pro { 1 } else { 2 })),
         pro,
         synced: Some(Synced {
-            me: Me { code: "K7Q2M-9XDAB".into(), name: "Mahir".into(), pro },
+            me: Me { code: code(1), name: "Mahir".into(), pro },
             friends: if pro {
                 vec![
-                    friend("Sam", "4FJ8R-20MZQ", true, Some("BlazBlue: Continuum Shift II"), false, 10),
-                    friend("Kai", "8BWQE-1KTT3", true, Some("Monster Hunter Freedom Unite"), true, 5),
-                    friend("Mina", "Z0P4N-6YHC2", true, None, false, 20),
-                    friend("Robin", "QX3VD-7HN2K", false, None, false, 3 * 3600),
-                    friend("Sora", "M2TPB-9EW4R", false, None, false, 2 * 86_400),
+                    friend("Sam", 2, true, Some("BlazBlue: Continuum Shift II"), false, 10),
+                    friend("Kai", 3, true, Some("Monster Hunter Freedom Unite"), true, 5),
+                    friend("Mina", 4, true, None, false, 20),
+                    friend("Robin", 5, false, None, false, 3 * 3600),
+                    friend("Sora", 6, false, None, false, 2 * 86_400),
                 ]
             } else {
-                vec![friend("Mahir", "K7Q2M-9XDAB", true, Some("Monster Hunter Freedom Unite"), true, 5)]
+                vec![friend("Mahir", 1, true, Some("Monster Hunter Freedom Unite"), true, 5)]
             },
-            requests: if pro { vec![Person { code: "W8KJ1-3ZQ7P".into(), name: "Alex".into() }] } else { Vec::new() },
-            sent: if pro { vec![Person { code: "H6YR0-5TM8C".into(), name: "Lee".into() }] } else { Vec::new() },
+            sent: if pro { vec![Person { code: code(7), name: "Lee".into() }] } else { Vec::new() },
             ..Synced::default()
         }),
         ..Friends::default()
@@ -268,11 +272,10 @@ pub fn status(screen: &str) -> Option<Demo> {
             if let Some(y) = &mut fs.synced {
                 y.invites.push(Invite {
                     id: "demo".into(),
-                    from: "K7Q2M-9XDAB".into(),
+                    from: code(1),
                     name: "Mahir".into(),
                     game: Some("Monster Hunter Freedom Unite".into()),
                     join: demo_code(),
-                    expires: pspconnect::pro::now() + 600,
                 });
             }
             games = vec![blazblue()];
@@ -284,7 +287,7 @@ pub fn status(screen: &str) -> Option<Demo> {
             games = vec![blazblue()];
             fs = friends(true);
             if let Some(y) = &mut fs.synced {
-                y.asks.push(Ask { from: "4FJ8R-20MZQ".into(), name: "Sam".into(), at: pspconnect::pro::now() });
+                y.asks.push(Ask { id: "demo".into(), from: code(2), name: "Sam".into() });
             }
             Phase::Connected(session(true, 1))
         }

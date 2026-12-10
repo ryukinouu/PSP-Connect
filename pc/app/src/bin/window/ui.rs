@@ -545,7 +545,7 @@ impl Painter<'_> {
             EntryKind::Join => ("Join a friend's game", "Paste the join code your friend sent you.", "Join"),
             EntryKind::Friend => (
                 "Add a friend",
-                "Type or paste your friend's friend code. They find it on the Friends page of their PSP-Connect.",
+                "Paste your friend's friend code: they copy it on the Friends page of their PSP-Connect. Friends add each other, so send them yours too.",
                 "Add",
             ),
             EntryKind::Name => (
@@ -1008,7 +1008,7 @@ impl App {
         };
         let (limit, cue, upper) = match kind {
             EntryKind::Join => (120, "PSPC-...", true),
-            EntryKind::Friend => (16, "XXXXX-XXXXX", true),
+            EntryKind::Friend => (120, "PSPF-...", true),
             EntryKind::Name => (friends::NAME_MAX, "Your name", false),
         };
         unsafe {
@@ -1110,7 +1110,7 @@ impl App {
             EntryKind::Join => {}
             EntryKind::Friend => {
                 match friends::clean_code(&text) {
-                    None => e.error = Some("That is not a friend code. A friend code has ten letters and digits, such as K7Q2M-9XDAB.".into()),
+                    None => e.error = Some("That is not a friend code. Copy it from the Friends page of your friend's PSP-Connect: it starts with PSPF.".into()),
                     Some(code) if Some(&code) == self.fst.code.as_ref() => {
                         e.error = Some("That is your own friend code: send it to your friend.".into())
                     }
@@ -1821,11 +1821,7 @@ fn run(start: Start) -> windows::core::Result<()> {
             Start::Engine(mode) => {
                 let engine = Engine::start(mode.or_else(net::load_mode).unwrap_or(Mode::Local), Box::new(notify));
                 let st = engine.poll();
-                let friends = Friends::start(
-                    data_dir(),
-                    Box::new(friends::Http::new(&friends::service_url())),
-                    Box::new(notify),
-                );
+                let friends = Friends::start(friends::Options::app(data_dir()), Box::new(notify));
                 let fst = friends.poll();
                 (Some(engine), st, None, Some(friends), fst)
             }

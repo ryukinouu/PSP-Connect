@@ -9,8 +9,7 @@ use pspconnect::net::NetStatus;
 pub enum Act {
     Invite,
     Ask,
-    Accept,
-    Decline,
+    /// Take someone off the list who has not added this PC yet.
     Cancel,
 }
 
@@ -29,7 +28,7 @@ pub enum Row {
     Person {
         code: String,
         name: String,
-        /// Online (green), offline (grey), or no dot (a request).
+        /// Online (green), offline (grey), or no dot (not a friend yet).
         online: Option<bool>,
         detail: String,
         buttons: Vec<Button>,
@@ -65,8 +64,8 @@ pub enum Banner {
     Ask { from: String, text: String, can_invite: bool },
 }
 
-pub const PRO_NOTE: &str = "Adding friends and inviting them is part of Raven Suite Pro, for those supporting the \
-project. The friends you add need no Pro: they accept, see you online and join your invites for free.";
+pub const PRO_NOTE: &str = "Adding a friend first and inviting friends is part of Raven Suite Pro, for those supporting \
+the project. Adding back someone who added you is free, and so are seeing friends online and joining their invites.";
 
 /// The game the PSP plays, by its name when the game server knows it.
 pub fn playing(st: &Status) -> Option<String> {
@@ -121,9 +120,9 @@ fn friend_detail(f: &Friend, now: u64) -> String {
     }
 }
 
-/// How many things wait for the user: requests, invites and asks.
+/// How many things wait for the user: invites and asks.
 pub fn waiting(fs: &Friends) -> usize {
-    fs.synced.as_ref().map_or(0, |y| y.requests.len() + y.invites.len() + y.asks.len())
+    fs.synced.as_ref().map_or(0, |y| y.invites.len() + y.asks.len())
 }
 
 pub fn page(fs: &Friends, st: &Status, now: u64) -> Page {
@@ -141,24 +140,8 @@ pub fn page(fs: &Friends, st: &Status, now: u64) -> Page {
     let mut rows = Vec::new();
     let mut hint = None;
     match &fs.synced {
-        None => rows.push(Row::Note(if fs.offline.is_some() { "Friends show up here once the service answers." } else { "Looking for your friends\u{2026}" }.into())),
+        None => rows.push(Row::Note(if fs.offline.is_some() { "Friends show up here once the friends network answers." } else { "Looking for your friends\u{2026}" }.into())),
         Some(y) => {
-            if !y.requests.is_empty() {
-                rows.push(Row::Section("Want to be your friend".into()));
-                for p in &y.requests {
-                    rows.push(Row::Person {
-                        code: p.code.clone(),
-                        name: p.name.clone(),
-                        online: None,
-                        detail: p.code.clone(),
-                        buttons: vec![
-                            Button { label: "Accept", act: Act::Accept, primary: true, locked: false },
-                            Button { label: "Decline", act: Act::Decline, primary: false, locked: false },
-                        ],
-                        friend: false,
-                    });
-                }
-            }
             if !y.friends.is_empty() {
                 let online = y.friends.iter().filter(|f| f.online).count();
                 rows.push(Row::Section(if online > 0 { format!("Friends   \u{00B7}   {online} online") } else { "Friends".into() }));
@@ -184,23 +167,23 @@ pub fn page(fs: &Friends, st: &Status, now: u64) -> Page {
                 }
             }
             if !y.sent.is_empty() {
-                rows.push(Row::Section("Asked to be friends".into()));
+                rows.push(Row::Section("Waiting for them to add you".into()));
                 for p in &y.sent {
                     rows.push(Row::Person {
                         code: p.code.clone(),
-                        name: if p.name.is_empty() { p.code.clone() } else { p.name.clone() },
+                        name: p.name.clone(),
                         online: None,
-                        detail: "Waiting for them to accept".into(),
+                        detail: "Send them your friend code too".into(),
                         buttons: vec![Button { label: "Cancel", act: Act::Cancel, primary: false, locked: false }],
                         friend: false,
                     });
                 }
             }
-            if y.friends.is_empty() && y.requests.is_empty() && y.sent.is_empty() {
+            if y.friends.is_empty() && y.sent.is_empty() {
                 rows.push(Row::Note(if fs.pro {
-                    "No friends yet. Add a friend with their friend code, or send them yours.".into()
+                    "No friends yet. Add a friend with their friend code and send them yours: friends add each other.".into()
                 } else {
-                    "No friends yet. Send your friend code to a friend with Raven Suite Pro: they add you, and you accept here."
+                    "No friends yet. Send your friend code to a friend with Raven Suite Pro: once they add you, add them back here for free."
                         .into()
                 }));
             }
@@ -247,6 +230,7 @@ mod tests {
     use super::*;
     use pspconnect::engine::{Game, Session};
     use pspconnect::friends::{Ask, Invite, Me, Person, Synced};
+    const CODE: &str = "PSPF-0000-TEST";
     use pspconnect::net::{Hosting, Mode};
     use std::collections::VecDeque;
     use std::time::Instant;
@@ -282,7 +266,7 @@ mod tests {
     }
 
     fn on(pro: bool, y: Synced) -> Friends {
-        Friends { on: true, name: "Mahir".into(), code: Some("JE5D0-ZXT1A".into()), pro, synced: Some(y), ..Friends::default() }
+        Friends { on: true, name: "Mahir".into(), code: Some(CODE.into()), pro, synced: Some(y), ..Friends::default() }
     }
 
     #[test]
@@ -315,13 +299,12 @@ mod tests {
     #[test]
     fn friends_with_what_they_do_and_what_can_be_done() {
         let y = Synced {
-            me: Me { code: "JE5D0-ZXT1A".into(), name: "Mahir".into(), pro: true },
+            me: Me { code: CODE.into(), name: "Mahir".into(), pro: true },
             friends: vec![
                 friend("Sam", true, Some("BlazBlue"), false),
                 friend("Kai", true, Some("MHFU"), true),
                 friend("Robin", false, None, false),
             ],
-            requests: vec![Person { code: "8BWQE-1KTT3".into(), name: "Alex".into() }],
             sent: vec![Person { code: "Z0P4N-6YHC2".into(), name: "Lee".into() }],
             ..Synced::default()
         };
@@ -332,7 +315,7 @@ mod tests {
         };
         assert!(!add_locked && hint.is_none() && pro_note.is_none());
         let sections: Vec<_> = rows.iter().filter_map(|r| if let Row::Section(s) = r { Some(s.as_str()) } else { None }).collect();
-        assert_eq!(sections, ["Want to be your friend", "Friends   \u{00B7}   2 online", "Asked to be friends"]);
+        assert_eq!(sections, ["Friends   \u{00B7}   2 online", "Waiting for them to add you"]);
         let person = |name: &str| {
             rows.iter()
                 .find_map(|r| match r {
@@ -346,8 +329,7 @@ mod tests {
         assert_eq!(buttons, vec![Button { label: "Invite", act: Act::Invite, primary: true, locked: false }]);
         assert_eq!(person("Kai"), ("Hosting MHFU".into(), Vec::new()), "both host: nothing to do");
         assert_eq!(person("Robin").0, "Online 3 hours ago");
-        assert_eq!(person("Alex").1.iter().map(|b| b.act).collect::<Vec<_>>(), [Act::Accept, Act::Decline]);
-        assert_eq!(person("Lee"), ("Waiting for them to accept".into(), vec![Button { label: "Cancel", act: Act::Cancel, primary: false, locked: false }]));
+        assert_eq!(person("Lee"), ("Send them your friend code too".into(), vec![Button { label: "Cancel", act: Act::Cancel, primary: false, locked: false }]));
 
         // Not hosting, without Pro: ask the friend who hosts; inviting would be locked anyway.
         let Page::On { rows, add_locked, hint, pro_note, .. } = page(&on(false, y), &status(Phase::Starting, NetStatus::Local), now) else {
@@ -365,8 +347,8 @@ mod tests {
     #[test]
     fn invites_and_asks_are_banners() {
         let y = Synced {
-            invites: vec![Invite { id: "i1".into(), from: "NHM9B-PEY2D".into(), name: "Sam".into(), game: Some("BlazBlue".into()), join: "PSPC-X".into(), expires: 9 }],
-            asks: vec![Ask { from: "8BWQE-1KTT3".into(), name: "Alex".into(), at: 5 }],
+            invites: vec![Invite { id: "i1".into(), from: "NHM9B-PEY2D".into(), name: "Sam".into(), game: Some("BlazBlue".into()), join: "PSPC-X".into() }],
+            asks: vec![Ask { id: "a1".into(), from: "8BWQE-1KTT3".into(), name: "Alex".into() }],
             ..Synced::default()
         };
         let local = status(Phase::Starting, NetStatus::Local);
