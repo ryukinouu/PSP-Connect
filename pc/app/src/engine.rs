@@ -99,6 +99,8 @@ pub struct Session {
     pub refused: u64,
     pub bytes_to_psp: u64,
     pub bytes_from_psp: u64,
+    /// The game's product code (such as ULUS10391), once it has logged in to the lobby.
+    pub product: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +137,8 @@ pub struct Room {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Game {
     pub name: String,
+    /// Its product codes (such as ULUS10391), as the server lists them.
+    pub ids: Vec<String>,
     /// Everyone in the game's lobby and rooms. Only players in rooms are listed by name.
     pub players: u32,
     pub rooms: Vec<Room>,
@@ -667,10 +671,11 @@ impl Worker {
         self.set_phase(Phase::Connecting);
         // The lobby's chat, read along from the PSP's lobby connection
         let (chat_tx, chat_rx) = mpsc::channel();
+        let (game_tx, game_rx) = mpsc::channel();
         let started = (|| -> Result<_> {
             let mut link = UsbLink::open(info)?;
             let hello = psp::hello(&mut link)?;
-            let tap = chat::Reader::tap(chat_tx, LOBBY_PORT);
+            let tap = chat::Reader::new(chat_tx).with_game(game_tx).into_tap(LOBBY_PORT);
             let relay = Relay::start(link, route_resolver(self.route.clone()), Some(tap))?;
             Ok((hello, relay))
         })();
@@ -693,6 +698,7 @@ impl Worker {
             refused: 0,
             bytes_to_psp: 0,
             bytes_from_psp: 0,
+            product: None,
         };
         say(&format!("{}  PSP connected ({}, {}).", local_time(), s.usb_speed, s.psp_build));
         self.set_notice(None);
@@ -717,6 +723,9 @@ impl Worker {
             s.refused = st.open_failures;
             s.bytes_to_psp = st.bytes_to_psp;
             s.bytes_from_psp = st.bytes_from_psp;
+            if let Some(product) = game_rx.try_iter().last() {
+                s.product = Some(product);
+            }
             let now = (s.lobby, s.game_connections, s.refused);
             if shown != Some(now) {
                 say(&format!("{}  lobby: {}, game connections: {}, refused: {}", local_time(),
@@ -803,6 +812,7 @@ pub fn parse_games(json: &str) -> Result<Vec<Game>> {
             .collect();
         games.push(Game {
             name: g["name"].as_str().unwrap_or("?").to_string(),
+            ids: g["game_ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_string)).collect(),
             players: count(&g["usercount"]),
             rooms,
         });
@@ -826,6 +836,7 @@ mod tests {
         assert_eq!(games.len(), 2);
         assert_eq!(games[0].name, "BlazBlue: Continuum Shift II");
         assert_eq!(games[0].players, 3);
+        assert_eq!(games[0].ids, ["NPJH50355", "ULUS10579"]);
         assert_eq!(games[0].rooms, vec![Room { name: "PSPCROOM".into(), players: vec!["MAHIR".into(), "PPSSPP".into()] }]);
         assert_eq!(games[1].players, 1);
         assert!(games[1].rooms.is_empty());

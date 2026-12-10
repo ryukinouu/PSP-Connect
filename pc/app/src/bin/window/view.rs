@@ -388,6 +388,7 @@ mod tests {
             refused: 0,
             bytes_to_psp: 0,
             bytes_from_psp: 0,
+            product: None,
         };
         let mut st = status(Phase::Connected(s.clone()));
         assert!(card(&st).is_none());
@@ -396,6 +397,7 @@ mod tests {
         assert_eq!(rows(&st), vec![Row::Note("No one is playing on the game server yet.".into())]);
         st.games = vec![Game {
             name: "BlazBlue: Continuum Shift II".into(),
+            ids: Vec::new(),
             players: 3,
             rooms: vec![Room { name: "PSPCROOM".into(), players: vec!["MAHIR".into(), "PPSSPP".into()] }],
         }];

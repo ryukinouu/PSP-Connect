@@ -120,15 +120,24 @@ pub struct Reader {
     /// For each connection: what the PSP sends, what it is sent.
     conns: HashMap<u64, (Stream, Stream)>,
     out: Sender<Line>,
+    /// Where the game's product code goes (such as ULUS10391), from the PSP's login.
+    game: Option<Sender<String>>,
 }
 
 impl Reader {
     pub fn new(out: Sender<Line>) -> Reader {
-        Reader { conns: HashMap::new(), out }
+        Reader { conns: HashMap::new(), out, game: None }
+    }
+
+    /// Also tells the game the PSP logs in with: its product code, such as ULUS10391.
+    pub fn with_game(mut self, game: Sender<String>) -> Reader {
+        self.game = Some(game);
+        self
     }
 
     pub fn passing(&mut self, conn: u64, what: Passing) {
         let out = &self.out;
+        let game = &self.game;
         let say = |who: Who, message: &[u8]| {
             let text = text(message);
             if !text.is_empty() {
@@ -147,6 +156,11 @@ impl Reader {
                     from.push(data, from_psp_len, |p| {
                         if p[0] == OP_CHAT {
                             say(Who::Me, &p[1..]);
+                        } else if p[0] == OP_LOGIN {
+                            let product = text(&p[1 + MAC + NICKNAME..]);
+                            if let (Some(tx), false) = (game, product.is_empty()) {
+                                let _ = tx.send(product);
+                            }
                         }
                     });
                 }
@@ -166,7 +180,12 @@ impl Reader {
 
     /// A tap for the bridge that reads the chat of the connections to `port` (the lobby's).
     pub fn tap(out: Sender<Line>, port: u16) -> Tap {
-        let mut reader = Reader::new(out);
+        Reader::new(out).into_tap(port)
+    }
+
+    /// This reader as a tap for the bridge, on the connections to `port` (the lobby's).
+    pub fn into_tap(self, port: u16) -> Tap {
+        let mut reader = self;
         Box::new(move |conn, to_port, what| {
             if to_port == port {
                 reader.passing(conn, what);
@@ -310,5 +329,20 @@ mod tests {
         tap(2, 27312, Passing::FromPsp(&chat_from_psp(b"CHAT")));
         assert_eq!(rx.try_recv(), Ok(Line { who: Who::Me, text: "CHAT".into() }));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tells_the_game_the_psp_logs_in_with() {
+        let (tx, rx) = mpsc::channel();
+        let (game_tx, game_rx) = mpsc::channel();
+        let mut tap = Reader::new(tx).with_game(game_tx).into_tap(27312);
+        tap(1, 27312, Passing::Opened);
+        let login = login();
+        // (in two pieces, as TCP may give it)
+        tap(1, 27312, Passing::FromPsp(&login[..50]));
+        assert!(game_rx.try_recv().is_err());
+        tap(1, 27312, Passing::FromPsp(&login[50..]));
+        assert_eq!(game_rx.try_recv(), Ok("ULUS10579".to_string()));
+        assert!(rx.try_recv().is_err(), "a login is not chat");
     }
 }

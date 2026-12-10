@@ -7,20 +7,61 @@ use std::time::{Duration, Instant};
 
 use pspconnect::chat::{Line, Who};
 use pspconnect::engine::{Game, Memstick, Phase, Room, Session, Status};
+use pspconnect::friends::{Ask, Friend, Invite, Me, Person, Status as Friends, Synced};
 use pspconnect::net::{Hosting, Joined, Mode, NetStatus, Problem, HOST_PORT};
 use pspconnect::setup::{AppStatus, PluginState};
 use pspconnect_tunnel::code::JoinCode;
 
-pub const SCREENS: &str =
-    "waiting, usb, setup, ready, driver, busy, server, connected, players, chat, host, host-warning, join, joining, refused, code";
+pub const SCREENS: &str = "waiting, usb, setup, ready, driver, busy, server, connected, players, chat, host, host-warning, \
+     join, joining, refused, code, friends-off, friends-name, friends, friends-free, add-friend, invite, ask";
 
 /// A demo screen.
 pub struct Demo {
     pub status: Status,
     /// A toast to show with it.
     pub toast: Option<&'static str>,
-    /// Asking for a join code.
-    pub enter_code: bool,
+    /// A box open: for a join code, a friend code or a name.
+    pub entry: Option<crate::ui::EntryKind>,
+    pub friends: Friends,
+    /// The Friends page shown.
+    pub friends_page: bool,
+}
+
+/// Friends as a supporter with a few friends sees them (`pro`), or a friend without Pro.
+fn friends(pro: bool) -> Friends {
+    let now = pspconnect::pro::now();
+    let friend = |name: &str, code: &str, online: bool, game: Option<&str>, hosting: bool, seen: u64| Friend {
+        code: code.into(),
+        name: name.into(),
+        online,
+        game: game.map(str::to_string),
+        hosting,
+        seen: Some(now - seen),
+    };
+    Friends {
+        on: true,
+        name: if pro { "Mahir".into() } else { "Sam".into() },
+        code: Some(if pro { "K7Q2M-9XDAB" } else { "4FJ8R-20MZQ" }.into()),
+        pro,
+        synced: Some(Synced {
+            me: Me { code: "K7Q2M-9XDAB".into(), name: "Mahir".into(), pro },
+            friends: if pro {
+                vec![
+                    friend("Sam", "4FJ8R-20MZQ", true, Some("BlazBlue: Continuum Shift II"), false, 10),
+                    friend("Kai", "8BWQE-1KTT3", true, Some("Monster Hunter Freedom Unite"), true, 5),
+                    friend("Mina", "Z0P4N-6YHC2", true, None, false, 20),
+                    friend("Robin", "QX3VD-7HN2K", false, None, false, 3 * 3600),
+                    friend("Sora", "M2TPB-9EW4R", false, None, false, 2 * 86_400),
+                ]
+            } else {
+                vec![friend("Mahir", "K7Q2M-9XDAB", true, Some("Monster Hunter Freedom Unite"), true, 5)]
+            },
+            requests: if pro { vec![Person { code: "W8KJ1-3ZQ7P".into(), name: "Alex".into() }] } else { Vec::new() },
+            sent: if pro { vec![Person { code: "H6YR0-5TM8C".into(), name: "Lee".into() }] } else { Vec::new() },
+            ..Synced::default()
+        }),
+        ..Friends::default()
+    }
 }
 
 fn demo_code() -> String {
@@ -55,9 +96,11 @@ pub fn status(screen: &str) -> Option<Demo> {
         refused: 0,
         bytes_to_psp: 0,
         bytes_from_psp: 0,
+        product: Some("ULUS10579".into()),
     };
     let blazblue = || Game {
         name: "BlazBlue: Continuum Shift II".into(),
+        ids: vec!["NPJH50355".into(), "ULUS10579".into()],
         players: 2,
         rooms: vec![Room { name: "PSPCROOM".into(), players: vec!["MAHIR".into(), "SAM".into()] }],
     };
@@ -75,7 +118,9 @@ pub fn status(screen: &str) -> Option<Demo> {
     let mut notice = None;
     let mut mode = Mode::Local;
     let mut net = NetStatus::Local;
-    let mut enter_code = false;
+    let mut entry = None;
+    let mut fs = Friends::default();
+    let mut friends_page = false;
     let phase = match screen {
         "waiting" => {
             notice = Some("Could not connect to the PSP: USB write timed out (the PSP is not reading).".into());
@@ -108,11 +153,13 @@ pub fn status(screen: &str) -> Option<Demo> {
             games = vec![
                 Game {
                     name: "BlazBlue: Continuum Shift II".into(),
+                    ids: vec!["NPJH50355".into(), "ULUS10579".into()],
                     players: 3,
                     rooms: vec![Room { name: "PSPCROOM".into(), players: vec!["MAHIR".into(), "PPSSPP".into()] }],
                 },
                 Game {
                     name: "Monster Hunter Freedom Unite".into(),
+                    ids: vec!["ULUS10391".into()],
                     players: 4,
                     rooms: vec![Room {
                         name: "Hunters".into(),
@@ -183,8 +230,63 @@ pub fn status(screen: &str) -> Option<Demo> {
             })
         }
         "code" => {
-            enter_code = true;
+            entry = Some(crate::ui::EntryKind::Join);
             Phase::Waiting { usb_mode: false }
+        }
+        "friends-off" => {
+            friends_page = true;
+            Phase::Waiting { usb_mode: false }
+        }
+        "friends-name" => {
+            friends_page = true;
+            entry = Some(crate::ui::EntryKind::Name);
+            Phase::Waiting { usb_mode: false }
+        }
+        "friends" => {
+            mode = Mode::Host { upnp: true };
+            net = hosting(Vec::new(), None);
+            games = vec![blazblue()];
+            fs = friends(true);
+            friends_page = true;
+            Phase::Connected(session(true, 0))
+        }
+        "friends-free" => {
+            games = vec![blazblue()];
+            fs = friends(false);
+            friends_page = true;
+            Phase::Connected(session(true, 0))
+        }
+        "add-friend" => {
+            fs = friends(true);
+            friends_page = true;
+            entry = Some(crate::ui::EntryKind::Friend);
+            Phase::Waiting { usb_mode: false }
+        }
+        "invite" => {
+            toast = Some("Mahir invites you to play Monster Hunter Freedom Unite");
+            fs = friends(false);
+            if let Some(y) = &mut fs.synced {
+                y.invites.push(Invite {
+                    id: "demo".into(),
+                    from: "K7Q2M-9XDAB".into(),
+                    name: "Mahir".into(),
+                    game: Some("Monster Hunter Freedom Unite".into()),
+                    join: demo_code(),
+                    expires: pspconnect::pro::now() + 600,
+                });
+            }
+            games = vec![blazblue()];
+            Phase::Connected(session(true, 0))
+        }
+        "ask" => {
+            mode = Mode::Host { upnp: true };
+            net = hosting(vec![("Kai".into(), 74)], None);
+            games = vec![blazblue()];
+            fs = friends(true);
+            if let Some(y) = &mut fs.synced {
+                y.asks.push(Ask { from: "4FJ8R-20MZQ".into(), name: "Sam".into(), at: pspconnect::pro::now() });
+            }
+            Phase::Connected(session(true, 1))
         }
         _ => return None,
     };
@@ -202,6 +304,8 @@ pub fn status(screen: &str) -> Option<Demo> {
             toasts: VecDeque::new(),
         },
         toast,
-        enter_code,
+        entry,
+        friends: fs,
+        friends_page,
     })
 }

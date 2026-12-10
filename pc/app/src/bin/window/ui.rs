@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use pspconnect::console::{open_log_file, say};
 use pspconnect::driver::local_time;
 use pspconnect::engine::{Command, Engine, Phase, Status};
+use pspconnect::friends::{self, Do, Friends, Status as FStatus};
 use pspconnect::net::{self, Mode, NetStatus, HOST_PORT};
 use pspconnect::psp;
 use pspconnect::server::data_dir;
@@ -22,10 +23,10 @@ use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
@@ -47,7 +48,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -68,12 +73,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG,
+    FLASHW_TRAY, GetForegroundWindow, WM_MOUSEWHEEL,
 };
 use windows_numerics::Vector2;
 
 use crate::demo::Demo;
 use crate::view::{self, Action, Card, Dot, Footer, Row};
+
+#[path = "friends_paint.rs"]
+mod friends_paint;
 
 const CLASS: PCWSTR = w!("PSP-Connect.Window");
 const TITLE: PCWSTR = w!("PSP-Connect");
@@ -86,6 +95,7 @@ const WM_DPICHANGED: u32 = 0x02E0;
 const TIMER: usize = 1;
 const TOAST_TIME: Duration = Duration::from_millis(2600);
 const GLYPH_SETTINGS: &str = "\u{E713}";
+const GLYPH_FRIENDS: &str = "\u{E716}";
 
 const ID_STATUS_PAGE: usize = 10;
 const ID_SERVER_LOG: usize = 11;
@@ -99,6 +109,10 @@ const ID_HOST: usize = 21;
 const ID_JOIN: usize = 22;
 const ID_COPY_CODE: usize = 23;
 const ID_NEW_CODE: usize = 24;
+const ID_FRIENDS_ON: usize = 30;
+const ID_FRIENDS_RENAME: usize = 31;
+const ID_FRIENDS_OFF: usize = 32;
+const ID_FRIENDS_FORGET: usize = 33;
 /// The join code box.
 const ID_ENTRY: usize = 100;
 const EM_SETSEL: u32 = 0x00B1;
@@ -130,6 +144,22 @@ enum Hit {
     Copy,
     /// Close the join code box.
     Cancel,
+    /// The Friends page, on and off.
+    Friends,
+    /// Switch friends on (asks for a name).
+    TurnOn,
+    /// Copy this PC's friend code.
+    FriendCopy,
+    AddFriend,
+    /// About Raven Suite Pro.
+    Pro,
+    /// A row's button: the row, the button.
+    Row(usize, usize),
+    /// A friend's name (a menu to remove them).
+    Name(usize),
+    /// A banner's buttons.
+    BannerYes(usize),
+    BannerNo(usize),
 }
 
 struct Fonts {
@@ -206,7 +236,7 @@ fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
 
 /// One frame's drawing: the render target, the brush, the fonts and the clickable areas.
 struct Painter<'a> {
-    rt: &'a ID2D1HwndRenderTarget,
+    rt: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     dw: &'a IDWriteFactory,
     f: &'a Fonts,
@@ -215,6 +245,8 @@ struct Painter<'a> {
     ch: f32,
     /// The bottom of the space for cards (above the bottom panel).
     bottom: f32,
+    /// The top of that space (under the bar and the banners).
+    top: f32,
     hot: Hit,
     down: Hit,
     hits: Vec<(Hit, D2D_RECT_F)>,
@@ -322,7 +354,7 @@ impl Painter<'_> {
         ((self.cw - w) / 2.0, w)
     }
 
-    fn bar(&mut self, st: &Status) {
+    fn bar(&mut self, st: &Status, waiting: usize, friends_open: bool) {
         let bar_h = self.px(48.0);
         let btn = self.px(34.0);
         let margin = self.px(8.0);
@@ -335,6 +367,16 @@ impl Painter<'_> {
         }
         let x = self.cw - margin - btn;
         self.icon_button(Hit::Menu, GLYPH_SETTINGS, x, (bar_h - btn) / 2.0, btn);
+        let x = x - btn - self.px(4.0);
+        if friends_open {
+            self.color(WHITE, 0.12);
+            self.round(rect(x, (bar_h - btn) / 2.0, x + btn, (bar_h + btn) / 2.0), self.px(6.0));
+        }
+        self.icon_button(Hit::Friends, GLYPH_FRIENDS, x, (bar_h - btn) / 2.0, btn);
+        if waiting > 0 {
+            self.color(BLUE_HOT, 1.0);
+            self.dot(x + btn - self.px(7.0), (bar_h - btn) / 2.0 + self.px(7.0), self.px(4.5));
+        }
 
         let dot_x = margin + self.px(10.0);
         self.color(
@@ -357,7 +399,7 @@ impl Painter<'_> {
         let body_h = if card.body.is_empty() { 0.0 } else { self.height(&card.body, &self.f.body, w) + self.px(6.0) };
         let notice_h = notice.map(|n| self.height(n, &self.f.body, w) + self.px(16.0)).unwrap_or(0.0);
         let action_h = if card.action.is_some() { self.px(58.0) } else { 0.0 };
-        let mut y = self.px(52.0).max((self.bottom - (title_h + body_h + notice_h + action_h)) / 2.0);
+        let mut y = self.top.max((self.bottom - (title_h + body_h + notice_h + action_h)) / 2.0);
 
         self.color(WHITE, 0.96);
         self.text(&card.title, &self.f.title, rect(x, y, x + w, y + title_h));
@@ -387,7 +429,7 @@ impl Painter<'_> {
         let (left, right) = (x + pad + self.px(4.0), x + w - pad - self.px(4.0));
 
         // What is left for the two panels between the bar and the toasts.
-        let room = self.bottom - self.px(52.0) - self.px(46.0) - title_h - body_h;
+        let room = self.bottom - self.top - self.px(46.0) - title_h - body_h;
 
         // The room's chat: its newest lines, in at most half of that while players are listed too.
         let (head_h, said_gap, said_name_w) = (self.px(26.0), self.px(5.0), self.px(104.0));
@@ -421,7 +463,7 @@ impl Painter<'_> {
             + body_h
             + if panel_h > 0.0 { gap + panel_h } else { 0.0 }
             + if chat_h > 0.0 { gap + chat_h } else { 0.0 };
-        let mut y = self.px(52.0).max((self.bottom - self.px(40.0) - total) / 2.0);
+        let mut y = self.top.max((self.bottom - self.px(40.0) - total) / 2.0);
 
         self.color(WHITE, 0.96);
         self.text(&title, &self.f.title, rect(x, y, x + w, y + title_h));
@@ -497,17 +539,28 @@ impl Painter<'_> {
     }
 
     /// Asks for a join code; the box itself is an edit control placed over [`Painter::field`].
-    fn entry(&mut self, error: Option<&str>) {
+    fn entry(&mut self, kind: EntryKind, error: Option<&str>, friends_on: bool) {
         let (x, w) = self.column();
-        let title = "Join a friend's game";
-        let body = "Paste the join code your friend sent you.";
+        let (title, body, ok) = match kind {
+            EntryKind::Join => ("Join a friend's game", "Paste the join code your friend sent you.", "Join"),
+            EntryKind::Friend => (
+                "Add a friend",
+                "Type or paste your friend's friend code. They find it on the Friends page of their PSP-Connect.",
+                "Add",
+            ),
+            EntryKind::Name => (
+                "Your name for friends",
+                "The name your friends see, next to the game your PSP plays. At most 24 characters.",
+                if friends_on { "Save" } else { "Turn on" },
+            ),
+        };
         let title_h = self.height(title, &self.f.title, w) + self.px(14.0);
         let body_h = self.height(body, &self.f.body, w) + self.px(16.0);
         let field_h = self.px(46.0);
         let error_h = error.map(|e| self.height(e, &self.f.body, w) + self.px(12.0)).unwrap_or(0.0);
         let buttons_h = self.px(38.0);
         let total = title_h + body_h + field_h + error_h + self.px(20.0) + buttons_h;
-        let mut y = self.px(52.0).max((self.bottom - total) / 2.0);
+        let mut y = self.top.max((self.bottom - total) / 2.0);
         self.color(WHITE, 0.96);
         self.text(title, &self.f.title, rect(x, y, x + w, y + title_h));
         y += title_h;
@@ -528,7 +581,7 @@ impl Painter<'_> {
         y += self.px(20.0);
         let (bw, gap) = (self.px(150.0), self.px(12.0));
         let left = self.cw / 2.0 - bw - gap / 2.0;
-        self.button_at(Hit::Action, "Join", rect(left, y, left + bw, y + buttons_h), true);
+        self.button_at(Hit::Action, ok, rect(left, y, left + bw, y + buttons_h), true);
         let left = self.cw / 2.0 + gap / 2.0;
         self.button_at(Hit::Cancel, "Cancel", rect(left, y, left + bw, y + buttons_h), false);
     }
@@ -630,10 +683,31 @@ struct App {
     entry: Option<Entry>,
     /// Where the window wants the join code box (client pixels), after painting.
     field: Option<RECT>,
+    friends: Option<Friends>,
+    fst: FStatus,
+    /// The Friends page is shown.
+    page: bool,
+    /// The game and hosting last told to friends.
+    presence: Option<(Option<String>, bool)>,
+    /// Rows of the friends list scrolled past, how many rows there are and how many fit.
+    scroll: usize,
+    rows_total: usize,
+    rows_fit: usize,
 }
 
 /// The join code box: an edit control on the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    /// A join code.
+    Join,
+    /// A friend code, to add a friend.
+    Friend,
+    /// The name friends see.
+    Name,
+}
+
 struct Entry {
+    kind: EntryKind,
     edit: HWND,
     font: HFONT,
     font_scale: f32,
@@ -700,21 +774,28 @@ impl App {
         if !self.ensure_target() {
             return;
         }
+        let (Some(rt), Some(brush)) = (self.rt.clone(), self.brush.clone()) else { return };
+        if self.draw(&rt, &brush).is_err() {
+            self.discard_target();
+        }
+    }
+
+    /// Draws the window into `rt` (its own, or a picture's).
+    fn draw(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush) -> windows::core::Result<()> {
         if self.fonts.is_none() {
             self.fonts = make_fonts(&self.dw, self.scale).ok();
         }
-        let (Some(rt), Some(brush), Some(fonts)) = (self.rt.clone(), self.brush.clone(), self.fonts.as_ref()) else {
-            return;
-        };
+        let Some(fonts) = self.fonts.as_ref() else { return Ok(()) };
         let mut p = Painter {
-            rt: &rt,
-            brush: &brush,
+            rt,
+            brush,
             dw: &self.dw,
             f: fonts,
             scale: self.scale,
             cw: self.cw,
             ch: self.ch,
             bottom: self.ch,
+            top: 52.0 * self.scale,
             hot: self.hot,
             down: self.down,
             hits: Vec::new(),
@@ -724,9 +805,22 @@ impl App {
             rt.BeginDraw();
             rt.Clear(Some(&D2D1_COLOR_F { r: BACKGROUND.0, g: BACKGROUND.1, b: BACKGROUND.2, a: 1.0 }));
         }
-        p.footer(&view::footer(&self.st));
+        let mut footer = view::footer(&self.st);
+        // On the Friends page the join code goes with each invite: a line, not the whole code.
+        if self.page && self.entry.is_none() {
+            if let Footer::Panel { code: code @ Some(_), lines, .. } = &mut footer {
+                *code = None;
+                *lines = vec!["Invite friends from the list, or copy the join code from the menu at the top right.".into()];
+            }
+        }
+        p.footer(&footer);
+        p.banners(&self.banners());
         if let Some(e) = &self.entry {
-            p.entry(e.error.as_deref());
+            p.entry(e.kind, e.error.as_deref(), self.fst.on);
+        } else if self.page {
+            let (total, fit) = p.friends_page(&self.friends_page(), self.scroll);
+            self.rows_total = total;
+            self.rows_fit = fit;
         } else {
             match view::card(&self.st) {
                 Some(card) => p.card(&card, self.st.notice.as_deref()),
@@ -736,7 +830,7 @@ impl App {
         if let Some((t, _)) = &self.toast {
             p.toast(t);
         }
-        p.bar(&self.st);
+        p.bar(&self.st, crate::friends_view::waiting(&self.fst), self.page);
         let hits = std::mem::take(&mut p.hits);
         let field = p.field;
         let drawn = unsafe { rt.EndDraw(None, None) };
@@ -751,13 +845,46 @@ impl App {
                 bottom: (f.bottom - inset) as i32,
             }
         });
-        if drawn.is_err() {
-            self.discard_target();
-        }
+        drawn
     }
 
     fn px(&self, v: f32) -> f32 {
         v * self.scale
+    }
+
+    /// Draws the window as it is into a PNG file: for the README and for checking a screen's
+    /// layout without a screen.
+    fn shot(&mut self, path: &std::path::Path) -> windows::core::Result<()> {
+        unsafe {
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let (w, h) = (self.cw as u32, self.ch as u32);
+            let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = self.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+            let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+            self.draw(&rt, &brush)?;
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), windows::Win32::Foundation::GENERIC_WRITE.0)?;
+            let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.ok_or_else(windows::core::Error::empty)?;
+            frame.Initialize(None)?;
+            frame.SetSize(w, h)?;
+            let mut format = GUID_WICPixelFormat32bppPBGRA;
+            frame.SetPixelFormat(&mut format)?;
+            frame.WriteSource(&bitmap, std::ptr::null())?;
+            frame.Commit()?;
+            encoder.Commit()
+        }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -778,6 +905,7 @@ impl App {
             self.toasts.extend(st.toasts.drain(..));
             self.st = st;
         }
+        self.pull_friends();
         self.next_toast();
         self.redraw();
     }
@@ -867,15 +995,29 @@ impl App {
         self.redraw();
     }
 
-    /// Shows the join code box, with the code on the clipboard if there is one.
-    fn open_entry(&mut self) {
+    /// Shows the box for a join code, a friend code or a name, with what is on the clipboard
+    /// if it is such a code (or the name friends see now).
+    fn open_entry(&mut self, kind: EntryKind) {
         if self.entry.is_some() {
             return;
         }
-        let pasted = clipboard_text().filter(|t| JoinCode::parse(t).is_ok());
+        let pasted = match kind {
+            EntryKind::Join => clipboard_text().filter(|t| JoinCode::parse(t).is_ok()),
+            EntryKind::Friend => clipboard_text().and_then(|t| friends::clean_code(&t)),
+            EntryKind::Name => Some(self.fst.name.clone()).filter(|n| !n.is_empty()),
+        };
+        let (limit, cue, upper) = match kind {
+            EntryKind::Join => (120, "PSPC-...", true),
+            EntryKind::Friend => (16, "XXXXX-XXXXX", true),
+            EntryKind::Name => (friends::NAME_MAX, "Your name", false),
+        };
         unsafe {
             let inst = GetModuleHandleW(PCWSTR::null()).map(|m| HINSTANCE(m.0)).ok();
-            let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE((ES_AUTOHSCROLL | ES_CENTER | ES_UPPERCASE) as u32);
+            let mut bits = ES_AUTOHSCROLL | ES_CENTER;
+            if upper {
+                bits |= ES_UPPERCASE;
+            }
+            let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(bits as u32);
             let Ok(edit) = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("EDIT"),
@@ -892,14 +1034,14 @@ impl App {
             ) else {
                 return;
             };
-            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(120)), None);
-            let cue: Vec<u16> = "PSPC-...".encode_utf16().chain(Some(0)).collect();
+            SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(limit)), None);
+            let cue: Vec<u16> = cue.encode_utf16().chain(Some(0)).collect();
             SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
             if let Some(t) = &pasted {
                 let _ = SetWindowTextW(edit, &HSTRING::from(t.trim()));
                 SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             }
-            self.entry = Some(Entry { edit, font: HFONT::default(), font_scale: 0.0, error: None });
+            self.entry = Some(Entry { kind, edit, font: HFONT::default(), font_scale: 0.0, error: None });
         }
         self.redraw();
     }
@@ -964,6 +1106,37 @@ impl App {
         let mut buf = [0u16; 256];
         let n = unsafe { GetWindowTextW(e.edit, &mut buf) }.max(0) as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
+        match e.kind {
+            EntryKind::Join => {}
+            EntryKind::Friend => {
+                match friends::clean_code(&text) {
+                    None => e.error = Some("That is not a friend code. A friend code has ten letters and digits, such as K7Q2M-9XDAB.".into()),
+                    Some(code) if Some(&code) == self.fst.code.as_ref() => {
+                        e.error = Some("That is your own friend code: send it to your friend.".into())
+                    }
+                    Some(code) => {
+                        self.close_entry();
+                        self.friends_do(Do::Add(code));
+                        return;
+                    }
+                }
+                self.redraw();
+                return;
+            }
+            EntryKind::Name => {
+                let name = friends::clean_name(&text);
+                if name.is_empty() {
+                    e.error = Some("Choose the name your friends will see.".into());
+                    self.redraw();
+                    return;
+                }
+                let on = self.fst.on;
+                self.close_entry();
+                self.friends_do(if on { Do::Rename(name) } else { Do::TurnOn { name } });
+                self.page = true;
+                return;
+            }
+        }
         match JoinCode::parse(&text) {
             Err(err) => e.error = Some(format!("{err:#}")),
             Ok(code) if own.as_deref() == Some(code.to_text().as_str()) => {
@@ -1083,6 +1256,39 @@ fn ask(hwnd: Option<HWND>, text: &str, caption: &str, style: MESSAGEBOX_STYLE) -
 }
 
 /// Host a game: asks whether the router may be asked to open the port.
+/// Flashes the window's taskbar button until it comes to the front (unless it is in front).
+fn flash(hwnd: HWND) {
+    unsafe {
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        let info = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+/// Before joining another game: asks if friends who joined this PC's game would be dropped.
+fn leaving_friends_ok(hwnd: HWND) -> bool {
+    let friends = with_app(|a| match &a.st.net {
+        NetStatus::Hosting(h) => h.friends.len(),
+        _ => 0,
+    })
+    .unwrap_or(0);
+    friends == 0
+        || message(
+            Some(hwnd),
+            "Friends are in your game: they are disconnected if you join another one.\n\nJoin anyway?",
+            "PSP-Connect",
+            MB_YESNO | MB_ICONQUESTION,
+        )
+}
+
 fn start_hosting(hwnd: HWND) {
     let text = format!(
         "Friends join your game over the internet with a join code that PSP-Connect shows here.\n\n\
@@ -1132,7 +1338,7 @@ fn about(hwnd: HWND) {
 /// The right-click (and settings button) menu. Runs without holding the app: the menu has
 /// its own message loop, which paints the window.
 fn show_menu(hwnd: HWND, at: POINT) {
-    let Some(st) = with_app(|a| a.st.clone()) else { return };
+    let Some((st, fst)) = with_app(|a| (a.st.clone(), a.fst.clone())) else { return };
     let stick = match &st.phase {
         Phase::MemoryStick(m) => Some(m.clone()),
         _ => None,
@@ -1176,6 +1382,14 @@ fn show_menu(hwnd: HWND, at: POINT) {
             stick.as_ref().is_some_and(|m| m.plugin == PluginState::Enabled || !m.restorable.is_empty()),
         );
         add(ID_DRIVER, "Set up USB driver", matches!(st.phase, Phase::DriverNeeded { .. }));
+        separator();
+        if fst.on {
+            add(ID_FRIENDS_RENAME, "Change your name for friends\u{2026}", true);
+            add(ID_FRIENDS_OFF, "Turn friends off", true);
+            add(ID_FRIENDS_FORGET, "Remove your friend code\u{2026}", true);
+        } else {
+            add(ID_FRIENDS_ON, "Turn on friends\u{2026}", true);
+        }
         separator();
         add(ID_LOGS, "Open log folder", true);
         add(ID_ABOUT, "About PSP-Connect", true);
@@ -1224,9 +1438,30 @@ fn show_menu(hwnd: HWND, at: POINT) {
         ID_LOCAL if st.mode != Mode::Local => play_here(hwnd, &st),
         ID_HOST if !matches!(st.mode, Mode::Host { .. }) => start_hosting(hwnd),
         ID_JOIN => {
-            with_app(App::open_entry);
+            with_app(|a| a.open_entry(EntryKind::Join));
         }
         ID_COPY_CODE => copy_code(hwnd),
+        ID_FRIENDS_ON | ID_FRIENDS_RENAME => {
+            with_app(|a| {
+                a.page = true;
+                a.open_entry(EntryKind::Name);
+            });
+        }
+        ID_FRIENDS_OFF => {
+            with_app(|a| a.friends_do(Do::TurnOff));
+        }
+        ID_FRIENDS_FORGET => {
+            if message(
+                Some(hwnd),
+                "Remove your friend code? Raven Suite's friends service forgets this PC: your friends, your friend \
+                 requests and your invites go, and your friends no longer see you.\n\n\
+                 Switching friends on again gives this PC a new friend code.",
+                "Friends",
+                MB_YESNO | MB_ICONQUESTION,
+            ) {
+                with_app(|a| a.friends_do(Do::Forget));
+            }
+        }
         ID_NEW_CODE => {
             if message(
                 Some(hwnd),
@@ -1249,12 +1484,28 @@ fn clicked(hwnd: HWND, id: Hit) {
                 if a.entry.is_some() {
                     a.submit_entry();
                 } else if a.action() == Some(Action::EnterCode) {
-                    a.open_entry();
+                    a.open_entry(EntryKind::Join);
                 } else if let Some(action) = a.action() {
                     a.run(action);
                 }
             });
         }
+        Hit::Friends => {
+            with_app(|a| {
+                a.close_entry();
+                a.page = !a.page;
+                a.scroll = 0;
+                a.redraw();
+            });
+        }
+        Hit::TurnOn
+        | Hit::FriendCopy
+        | Hit::AddFriend
+        | Hit::Pro
+        | Hit::Row(..)
+        | Hit::Name(_)
+        | Hit::BannerYes(_)
+        | Hit::BannerNo(_) => friends_paint::clicked(hwnd, id),
         Hit::Copy => copy_code(hwnd),
         Hit::Cancel => {
             with_app(App::close_entry);
@@ -1324,6 +1575,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_app(App::pull);
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            with_app(|a| {
+                if a.page && a.entry.is_none() {
+                    let steps = -delta / 120 * 2;
+                    let max = a.rows_total.saturating_sub(a.rows_fit.max(1)) as i32;
+                    let scroll = (a.scroll as i32 + steps).clamp(0, max.max(0)) as usize;
+                    if scroll != a.scroll {
+                        a.scroll = scroll;
+                        a.redraw();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_xy(lp);
             with_app(|a| a.mouse_move(x, y));
@@ -1378,8 +1644,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_KEYDOWN => {
             if wp.0 == VK_RETURN.0 as usize || wp.0 == VK_SPACE.0 as usize {
                 with_app(|a| {
-                    if a.action() == Some(Action::EnterCode) {
-                        a.open_entry();
+                    if a.page || a.entry.is_some() {
+                        // (Enter belongs to the page's own buttons there)
+                    } else if a.action() == Some(Action::EnterCode) {
+                        a.open_entry(EntryKind::Join);
                     } else if let Some(action) = a.action() {
                         a.run(action);
                     }
@@ -1406,10 +1674,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 enum Start {
     /// The mode: from the command line, else as chosen last time.
     Engine(Option<Mode>),
-    Demo(Demo),
+    /// A demo screen, and the picture file to draw it into instead of showing it.
+    Demo(Demo, Option<std::path::PathBuf>),
 }
 
-const USAGE: &str = "Usage: PSP-Connect.exe [--server HOST] [--demo SCREEN]";
+const USAGE: &str = "Usage: PSP-Connect.exe [--server HOST] [--demo SCREEN [--shot FILE.png]]";
 
 fn parse_args(args: &[String]) -> Result<Start, String> {
     let mut start = Start::Engine(None);
@@ -1421,8 +1690,12 @@ fn parse_args(args: &[String]) -> Result<Start, String> {
                 _ => return Err(format!("--server needs a host name or address.\n\n{USAGE}")),
             },
             "--demo" => match it.next().and_then(|s| crate::demo::status(s)) {
-                Some(demo) => start = Start::Demo(demo),
+                Some(demo) => start = Start::Demo(demo, None),
                 None => return Err(format!("--demo needs one of: {}.\n\n{USAGE}", crate::demo::SCREENS)),
+            },
+            "--shot" => match (&mut start, it.next()) {
+                (Start::Demo(_, shot), Some(path)) if !path.is_empty() => *shot = Some(path.into()),
+                _ => return Err(format!("--shot needs --demo SCREEN before it, and a file name.\n\n{USAGE}")),
             },
             other => return Err(format!("Unknown option {other}.\n\n{USAGE}")),
         }
@@ -1445,6 +1718,17 @@ pub fn main() {
     };
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if let Start::Demo(_, Some(path)) = &start {
+        let path = path.clone();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        if let Err(e) = run(start) {
+            eprintln!("PSP-Connect could not draw {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        return;
     }
     if matches!(start, Start::Demo(..)) {
         if let Err(e) = run(start) {
@@ -1527,23 +1811,31 @@ fn run(start: Start) -> windows::core::Result<()> {
         let _ = GetClientRect(hwnd, &mut client);
 
         let raw = hwnd.0 as isize;
-        let mut enter_code = false;
-        let (engine, st, toast) = match start {
+        let mut entry = None;
+        let mut shot = None;
+        let mut page = false;
+        let notify = move || {
+            let _ = PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_STATUS, WPARAM(0), LPARAM(0));
+        };
+        let (engine, st, toast, friends, fst) = match start {
             Start::Engine(mode) => {
-                let engine = Engine::start(
-                    mode.or_else(net::load_mode).unwrap_or(Mode::Local),
-                    Box::new(move || {
-                        let _ = PostMessageW(Some(HWND(raw as *mut c_void)), WM_APP_STATUS, WPARAM(0), LPARAM(0));
-                    }),
-                );
+                let engine = Engine::start(mode.or_else(net::load_mode).unwrap_or(Mode::Local), Box::new(notify));
                 let st = engine.poll();
-                (Some(engine), st, None)
+                let friends = Friends::start(
+                    data_dir(),
+                    Box::new(friends::Http::new(&friends::service_url())),
+                    Box::new(notify),
+                );
+                let fst = friends.poll();
+                (Some(engine), st, None, Some(friends), fst)
             }
             // A demo's toast stays up.
-            Start::Demo(demo) => {
-                enter_code = demo.enter_code;
+            Start::Demo(demo, file) => {
+                entry = demo.entry;
+                page = demo.friends_page;
+                shot = file;
                 let toast = demo.toast.map(|t| (t.to_string(), Instant::now() + Duration::from_secs(3600)));
-                (None, demo.status, toast)
+                (None, demo.status, toast, None, demo.friends)
             }
         };
         APP.with(|cell| {
@@ -1568,10 +1860,23 @@ fn run(start: Start) -> windows::core::Result<()> {
                 last_redraw: Instant::now(),
                 entry: None,
                 field: None,
+                friends,
+                fst,
+                page,
+                presence: None,
+                scroll: 0,
+                rows_total: 0,
+                rows_fit: 0,
             })
         });
-        if enter_code {
-            with_app(App::open_entry);
+        if let Some(kind) = entry {
+            with_app(|a| a.open_entry(kind));
+        }
+        if let Some(path) = shot {
+            let drawn = with_app(|a| a.shot(&path)).unwrap_or(Ok(()));
+            let _ = DestroyWindow(hwnd);
+            APP.with(|cell| cell.borrow_mut().take());
+            return drawn;
         }
         SetTimer(Some(hwnd), TIMER, 250, None);
         let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -1595,6 +1900,9 @@ fn run(start: Start) -> windows::core::Result<()> {
         if let Some(mut app) = app {
             if let Some(engine) = app.engine.take() {
                 engine.stop();
+            }
+            if let Some(friends) = app.friends.take() {
+                friends.stop();
             }
         }
     }
