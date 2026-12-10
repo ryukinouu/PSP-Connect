@@ -102,4 +102,8 @@ game: how they were drawn and how long the graphics chip took.
 
 ## License
 
-GPL-3.0-or-later (aemu is GPL-3.0). See LICENSE.
+Copyright (C) 2026 Mahir Hassan. PSP-Connect is free software: you can share and change it under the GNU General Public License, version 3 or
+(at your option) any later version. See [LICENSE](LICENSE). It is built on aemu (GPL-3.0).
+
+The licence covers the code, not the Raven Suite name, the raven logo or the apps' names and
+icons: see [TRADEMARKS.md](TRADEMARKS.md).
