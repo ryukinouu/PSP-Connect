@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "pspconnect"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -698,11 +698,11 @@ dependencies = [
 
 [[package]]
 name = "pspconnect-link"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "pspconnect-tunnel"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "quinn",
