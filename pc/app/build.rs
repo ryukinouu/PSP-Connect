@@ -2,6 +2,7 @@
 //   out/PSP/GAME/PSPConnectUSBTest   the USB test app        -> EBOOT.PBP, usblink.prx in OUT_DIR
 //   out/memstick                     PSP-Connect's files      -> memstick_files.rs in OUT_DIR
 //   out/server                       the game server          -> server_files.rs in OUT_DIR
+//                                    (out/server-linux and out/server-macos for those systems)
 // and, for Windows, compiles res/app.rc (icon, manifest, version) into PSP-Connect.exe.
 use std::{env, fs, path::Path, path::PathBuf};
 
@@ -57,8 +58,13 @@ fn main() {
     code.push_str("];\n");
     fs::write(out.join("memstick_files.rs"), code).unwrap();
 
-    // The game server (pc/server/build-windows.sh). config.json is left out: the app writes its own.
-    let server = manifest.join("../../out/server");
+    // The game server for the system this is built for (pc/server/build-windows.sh, build-unix.sh).
+    // config.json is left out: the app writes its own.
+    let server = manifest.join(match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => "../../out/server",
+        Ok("macos") => "../../out/server-macos",
+        _ => "../../out/server-linux",
+    });
     println!("cargo:rerun-if-changed={}", server.display());
     let mut files = Vec::new();
     collect(&server, "", &mut files);

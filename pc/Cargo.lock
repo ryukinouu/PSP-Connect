@@ -678,12 +678,13 @@ dependencies = [
 
 [[package]]
 name = "pspconnect"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64",
  "curve25519-dalek",
  "ed25519-dalek",
+ "libc",
  "mainline",
  "nusb",
  "pspconnect-link",
@@ -698,11 +699,11 @@ dependencies = [
 
 [[package]]
 name = "pspconnect-link"
-version = "0.4.1"
+version = "0.5.0"
 
 [[package]]
 name = "pspconnect-tunnel"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "quinn",

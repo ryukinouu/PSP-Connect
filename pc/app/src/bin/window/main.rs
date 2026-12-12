@@ -8,19 +8,13 @@
 //!   PSP-Connect.exe [--server HOST] [--demo SCREEN [--shot FILE.png]]
 //!
 //! `--server HOST` relays to another aemu server instead of the one built in.
-//! `--demo SCREEN` shows one screen with made-up data (see demo.rs) and does nothing else;
+//! `--demo SCREEN` shows one screen with made-up data (the library's demo.rs) and does nothing else;
 //! with `--shot FILE.png` it draws that screen into a picture file instead of showing it.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg_attr(not(windows), allow(dead_code))]
-mod view;
-
-#[cfg_attr(not(windows), allow(dead_code))]
-mod friends_view;
-
-#[cfg(windows)]
-mod demo;
+// What it says (view, friends_view) and the demo screens are in the library, shared with the
+// window for Linux and macOS (desktop/).
 #[cfg(windows)]
 mod ui;
 
@@ -31,6 +25,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("PSP-Connect's window runs on Windows. Use pspconnect (the console app) here.");
+    eprintln!("This is PSP-Connect's window for Windows. The one for Linux and macOS is in desktop/.");
     std::process::exit(1);
 }

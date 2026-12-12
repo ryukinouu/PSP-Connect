@@ -8,6 +8,7 @@ Status: Phase 4 built: one PC hosts, friends join over the internet with a join 
 support with UPnP), or with one click from an invite (friends and invites since 0.4.0). Tested with a
 friend's PC: hosting, joining, friends and invites (2026-12-10).
 Runs next to PSP-Projector (0.3.0 or newer): both share the PSP's USB port.
+For Windows, and since 0.5.0 for [Linux and macOS](#linux-and-macos).
 
 ## Build
 
@@ -20,6 +21,24 @@ Requires Docker Desktop only.
 `out\PC\PSP-Connect.exe` is the app: one file, with the game server and the PSP files built in.
 `pspconnect.exe` is the same in a console window, kept for testing (`--host`, `--join CODE`,
 `--check-router`).
+
+The app for Linux and macOS is built on those systems, from the same engine (`pc/app`, the library
+`pspconnect`) with another window around it: `desktop/`, Tauri 2 and Svelte 5, which draws what
+`pc/app/src/view.rs` and `friends_view.rs` say, as the Windows window (`pc/app/src/bin/window`)
+does. It needs Rust, Node 22, a C++ compiler, and on Linux the packages Tauri builds against
+(`libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev
+patchelf file`). The PSP's files are not built there: they are taken from a release, or from `out\`
+of a Windows build.
+
+```sh
+unzip PSP-Connect-PSP.zip -d out                  # the PSP's files (from the release; `.\build.ps1 pspzip` makes it)
+bash pc/server/build-unix.sh out/server-linux     # the game server; out/server-macos on a Mac
+(cd pc && cargo test --workspace)                 # the engine's tests
+cd desktop && npm ci
+npm run check && npm test && (cd src-tauri && cargo test)
+npm run bundle                                    # out/PSP-Connect-linux-x86_64.AppImage, or out/PSP-Connect-macos.zip on a Mac
+npm run tauri dev -- -- --demo friends            # the window from source, here with a demo screen
+```
 
 ## Friends and invites
 
@@ -37,7 +56,8 @@ is free: adding back someone who added you, seeing friends online, joining an in
 There is no server. Friends find each other through BitTorrent's Mainline DHT, the public network of
 millions of computers that keeps small signed records (BEP 44, at most 1000 bytes, forgotten after
 about two hours unless published again), and only once friends are switched on. Each PC has an Ed25519
-key in `%LOCALAPPDATA%\PSP-Connect\friends-key.txt`; the friend code is the public key itself
+key in `friends-key.txt` in PSP-Connect's folder (`%LOCALAPPDATA%\PSP-Connect`; on Linux and macOS
+see [below](#linux-and-macos)); the friend code is the public key itself
 (`PSPF-` and 55 letters and digits, with a check), so it is all a friend needs. Each PC keeps two kinds
 of record in the DHT, both signed by its key:
 
@@ -55,7 +75,7 @@ other friends get in their records, so the one removed can no longer read the PC
 server to ask, the app checks the Pro entitlement itself. **Remove your friend code** in the menu
 deletes the key. The game's own traffic never goes through the DHT.
 
-`pc/app/src/friends.rs` is the records and its thread, `pc/app/src/bin/window/friends_view.rs` what
+`pc/app/src/friends.rs` is the records and its thread, `pc/app/src/friends_view.rs` what
 the page says. Its tests run with records in memory and through a test DHT on the PC; two (ignored
 unless asked for) go through the real DHT: `cargo test -p pspconnect --lib -- --ignored real_dht
 --nocapture` (on this PC: a record published in about 2 seconds and read in 2.3; two PCs friends in
@@ -67,6 +87,7 @@ unless asked for) go through the real DHT: `cargo test -p pspconnect --lib -- --
 
 `PSP-Connect.exe --demo SCREEN --shot FILE.png` draws any demo screen into a picture without a PSP or
 a screen (`friends`, `friends-free`, `friends-off`, `invite`, `ask`, `add-friend` and the others).
+On Linux and macOS `--demo SCREEN` shows the same screens in the window (there is no `--shot`).
 
 ## The in-game menu
 
@@ -128,6 +149,119 @@ joining, takes other ports that PPSSPP does not look at), and games in PPSSPP sh
 default network settings".
 
 Tried with BlazBlue: Continuum Shift II, PPSSPP 1.20.4 against a PSP-3000 on the same PC.
+
+## Linux and macOS
+
+New in 0.5.0: `PSP-Connect-linux-x86_64.AppImage` (64-bit Linux: Ubuntu 22.04 or newer, Fedora,
+Debian 12 and the like, on X11 and on Wayland) and `PSP-Connect-macos.zip` (`PSP-Connect.app` for
+Apple silicon and Intel Macs, macOS 10.15 or newer). They do what the Windows program does, with the
+same PSP files, and play with friends on any of the three.
+
+Both are built and tested by GitHub's runners (`.github/workflows/release.yml`): the engine's tests
+run on Linux and on a Mac, the game server is built and started there, and each program is started
+once. On Linux in a container I also ran the tests, built the AppImage, started it (its game server
+answers, and ends with it), and looked at every screen of the window (`--demo`) and clicked through
+its menus, boxes and dialogs on an X11 screen (Xvfb) and on a Wayland desktop (sway, with no X11 at
+all). A FAT-formatted file mounted under `/media` stood in for a memory stick: it is found and set
+up. **Not tried yet:** a real Linux PC or Mac, and so a PSP on either: the USB link, setting up the
+memory stick there, the USB access rule with its password prompt, and a game. On a Mac nothing has
+run outside GitHub's runner.
+
+### Linux
+
+1. Make the AppImage a program and start it:
+   `chmod +x PSP-Connect-linux-x86_64.AppImage && ./PSP-Connect-linux-x86_64.AppImage`
+   (or **Properties → Allow executing file as program** in the file manager, then double-click).
+   An AppImage needs FUSE 2: if it does not start, install it (`sudo apt install libfuse2` on
+   Ubuntu 22.04, `libfuse2t64` on 24.04), or start it with `--appimage-extract-and-run`.
+2. Put the PSP in USB mode (**Settings → USB Connection**). The desktop mounts its memory stick
+   (under `/media/<you>` or `/run/media/<you>`; one under `/mnt` is found too), and PSP-Connect
+   offers **Set up PSP**. Afterwards eject the memory stick on the computer before leaving USB mode
+   on the PSP, so that everything is written.
+3. Start a game. The first time, PSP-Connect says **PSP found, but this user may not use it yet**:
+   Linux lets only the administrator use a USB device until a rule says who else may. **Allow USB
+   access** adds that rule after the system's password prompt (`pkexec`), and the PSP connects.
+
+The rule is one file that PSP-Projector, PSP-Connect and PSP-Controller share. It lets the person
+sitting at the computer use a PSP (and lets PSP-Controller make its virtual devices), and can be
+installed by hand instead: save it as `/etc/udev/rules.d/70-raven-suite-psp.rules` as
+administrator, then unplug the PSP's cable and plug it in again.
+
+```
+# Raven Suite: lets the person at this computer use a PSP over USB (PSP-Projector, PSP-Connect,
+# PSP-Controller), and lets PSP-Controller make its virtual keyboard, mouse and controller.
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="01c9", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0de", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0df", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0e0", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0c1", TAG+="uaccess"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+```
+
+It runs on X11 and on Wayland, whichever the desktop uses (GTK chooses; `GDK_BACKEND` overrides
+it). WebKitGTK's DMA-BUF drawing is switched off, because it leaves the window blank on some
+systems (NVIDIA's driver, virtual machines, some Wayland desktops); with NVIDIA's own driver its
+compositing is switched off too. Each can be turned back on: start it with
+`WEBKIT_DISABLE_DMABUF_RENDERER=0` or `WEBKIT_DISABLE_COMPOSITING_MODE=0`. The AppImage brings
+WebKitGTK and GTK with it, but not the Wayland and graphics libraries, which have to be the
+system's own.
+
+### macOS
+
+1. Unzip `PSP-Connect-macos.zip` and move `PSP-Connect.app` to **Applications**.
+2. The app is not from the App Store and is not notarized, so the first time macOS refuses to open
+   it. Open it once, close the message, then go to **System Settings → Privacy & Security**, and
+   by "PSP-Connect was blocked" press **Open Anyway** (and confirm). After that it opens like any
+   app.
+3. Put the PSP in USB mode: its memory stick appears in Finder and in `/Volumes`, and PSP-Connect
+   offers **Set up PSP**. The first time, macOS asks whether PSP-Connect may use files on a
+   removable volume: allow it. Eject the memory stick in Finder before leaving USB mode.
+4. Start a game: the PSP connects. A Mac needs no driver and no rule for it.
+
+### Where things are
+
+| | Linux | macOS |
+|---|---|---|
+| PSP-Connect's folder: its log, the game server and its log, the settings, the friends key | `$XDG_DATA_HOME/PSP-Connect` (`~/.local/share/PSP-Connect`) | `~/Library/Application Support/PSP-Connect` |
+| Raven Suite Pro, as the hub writes it | `$XDG_CONFIG_HOME/Raven Suite/entitlement.json` (`~/.config/…`) | `~/Library/Application Support/Raven Suite/entitlement.json` |
+| The mark that PSP-Connect is running: `PSP-Connect.lock`, held with `flock` | `$XDG_RUNTIME_DIR/raven-suite/` | `$TMPDIR/raven-suite/` |
+
+(Without those folders the mark is in `/tmp/raven-suite-<uid>/`. On Windows the mark is the mutex
+`PSP-Connect.SingleInstance`. PSP-Projector and PSP-Controller, which use the same USB port, look
+for it and leave theirs the same way.)
+
+The game server is the same `aemu_postoffice`, built for each system by
+`pc/server/build-unix.sh`. It ends with the app, also when the app is killed: a small shell
+process that the app starts with it waits for the app to go and ends the server then.
+
+## Releasing
+
+A release is `PSP-Connect.exe`, `PSP-Connect-linux-x86_64.AppImage`, `PSP-Connect-macos.zip`,
+`PSP-Connect-PSP.zip` and the source zip in the public `ryukinouu/raven-suite-releases`, tagged
+`connect-vX.Y.Z`, with the notes from `release-notes/`. Every program carries the same PSP files,
+byte for byte, and a `usblink.prx` built again differs by its build time, so the PSP files are
+built once, on Windows, and the other two builds take them from a release.
+
+1. Build on Windows (`.\build.ps1`, or `.\build.ps1 pc` for a release that leaves the PSP's files
+   as they are), sign `out\PC\PSP-Connect.exe`, and make the zip of the PSP files the program was
+   built with: `.\build.ps1 pspzip` writes `out\PSP-Connect-PSP.zip`.
+2. Build the Linux and macOS programs: start `.github/workflows/release.yml` by hand (Actions →
+   Run workflow). It checks that `pc/Cargo.toml` and `desktop/` (`package.json`, `Cargo.toml`,
+   `tauri.conf.json`) say the same version, takes `PSP-Connect-PSP.zip` from the newest release
+   that has one, builds and tests both programs with it, and keeps them with the run
+   (Artifacts). That fits a release whose PSP files are those of the release before.
+3. Publish all of it by hand:
+   `gh release create connect-vX.Y.Z out/PC/PSP-Connect.exe PSP-Connect-linux-x86_64.AppImage PSP-Connect-macos.zip out/PSP-Connect-PSP.zip PSP-Connect-X.Y.Z-source.zip --repo ryukinouu/raven-suite-releases --title "PSP-Connect X.Y.Z" --notes-file release-notes/vX.Y.Z.md --latest=false`
+4. Push the tag `vX.Y.Z` to this repository. The workflow runs once more, now with the PSP files
+   of that release, and leaves the files the release has as they are.
+
+A release with new PSP files has to give them to the workflow first: make the release a draft
+with the Windows program, the PSP zip and the source zip (`gh release create … --draft`), then
+push the tag. The workflow reads the draft, adds the Linux and macOS programs and publishes it.
+That needs the secret `RELEASES_TOKEN` in this repository (Settings → Secrets and variables →
+Actions): a fine-grained token for `ryukinouu/raven-suite-releases` with **Contents: Read and
+write**, as PSP-Projector uses. **Not tried yet:** this repository has no such secret, so the
+workflow has never published; without it, it leaves its two files with the run.
 
 ## License
 

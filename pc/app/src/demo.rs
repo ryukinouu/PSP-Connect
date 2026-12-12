@@ -1,16 +1,29 @@
-//! `PSP-Connect.exe --demo SCREEN`: one screen with made-up data, to check the layout without a
-//! PSP. Nothing runs: no game server, no USB, no files changed.
+//! `PSP-Connect --demo SCREEN`: one screen with made-up data, to check the layout without a
+//! PSP. Nothing runs: no game server, no USB, no files changed. Both windows show these.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pspconnect::chat::{Line, Who};
-use pspconnect::engine::{Game, Memstick, Phase, Room, Session, Status};
-use pspconnect::friends::{Ask, Friend, Identity, Invite, Me, Person, Status as Friends, Synced};
-use pspconnect::net::{Hosting, Joined, Mode, NetStatus, Problem, HOST_PORT};
-use pspconnect::setup::{AppStatus, PluginState};
 use pspconnect_tunnel::code::JoinCode;
+
+use crate::chat::{Line, Who};
+use crate::engine::{Game, Memstick, Phase, Room, Session, Status};
+use crate::friends::{Ask, Friend, Identity, Invite, Me, Person, Status as Friends, Synced};
+use crate::net::{Hosting, Joined, Mode, NetStatus, Problem, HOST_PORT};
+use crate::setup::{AppStatus, PluginState};
+use crate::system::{usb_setup_words, Os};
+
+/// A box the window asks something in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum EntryKind {
+    /// A join code.
+    Join,
+    /// A friend code, to add a friend.
+    Friend,
+    /// The name friends see.
+    Name,
+}
 
 pub const SCREENS: &str = "waiting, usb, setup, ready, driver, busy, server, connected, players, chat, host, host-warning, \
      join, joining, refused, code, friends-off, friends-name, friends, friends-free, add-friend, invite, ask";
@@ -21,7 +34,7 @@ pub struct Demo {
     /// A toast to show with it.
     pub toast: Option<&'static str>,
     /// A box open: for a join code, a friend code or a name.
-    pub entry: Option<crate::ui::EntryKind>,
+    pub entry: Option<EntryKind>,
     pub friends: Friends,
     /// The Friends page shown.
     pub friends_page: bool,
@@ -34,7 +47,7 @@ fn code(n: u8) -> String {
 }
 
 fn friends(pro: bool) -> Friends {
-    let now = pspconnect::pro::now();
+    let now = crate::pro::now();
     let friend = |name: &str, n: u8, online: bool, game: Option<&str>, hosting: bool, seen: u64| Friend {
         code: code(n),
         name: name.into(),
@@ -81,7 +94,7 @@ fn demo_code() -> String {
 
 pub fn status(screen: &str) -> Option<Demo> {
     let stick = |files, plugin, conflicts: &[&str]| Memstick {
-        root: PathBuf::from("E:\\"),
+        root: PathBuf::from(if cfg!(windows) { "E:\\" } else { "/media/me/PSP" }),
         ark4: true,
         embedded: true,
         files,
@@ -137,10 +150,10 @@ pub fn status(screen: &str) -> Option<Demo> {
             Phase::MemoryStick(stick(AppStatus::UpToDate, PluginState::Enabled, &[]))
         }
         "driver" => Phase::DriverNeeded { pid: 0xC0DE, current: "none".into() },
-        "busy" => Phase::Busy {
-            title: "Setting up the USB driver\u{2026}".into(),
-            detail: "If Windows asks for permission, choose Yes.".into(),
-        },
+        "busy" => {
+            let (title, detail) = usb_setup_words(Os::current()).busy;
+            Phase::Busy { title: title.into(), detail: detail.into() }
+        }
         "server" => Phase::Problem(Problem {
             title: "The game server is not running".into(),
             detail: "port 27312 on this PC is already in use. Is PSP-Connect already running, or another ad hoc \
@@ -234,7 +247,7 @@ pub fn status(screen: &str) -> Option<Demo> {
             })
         }
         "code" => {
-            entry = Some(crate::ui::EntryKind::Join);
+            entry = Some(EntryKind::Join);
             Phase::Waiting { usb_mode: false }
         }
         "friends-off" => {
@@ -243,7 +256,7 @@ pub fn status(screen: &str) -> Option<Demo> {
         }
         "friends-name" => {
             friends_page = true;
-            entry = Some(crate::ui::EntryKind::Name);
+            entry = Some(EntryKind::Name);
             Phase::Waiting { usb_mode: false }
         }
         "friends" => {
@@ -263,7 +276,7 @@ pub fn status(screen: &str) -> Option<Demo> {
         "add-friend" => {
             fs = friends(true);
             friends_page = true;
-            entry = Some(crate::ui::EntryKind::Friend);
+            entry = Some(EntryKind::Friend);
             Phase::Waiting { usb_mode: false }
         }
         "invite" => {

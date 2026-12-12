@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#if __unix__
+#if __unix__ || defined(__APPLE__)
 #include <pthread.h>
 #endif
 
@@ -21,7 +21,10 @@ std::string mac_bytes_to_mac_string(std::string mac){
 }
 
 void set_thread_name(std::string name){
-	#if __unix__
+	#if defined(__APPLE__)
+	// PSP-Connect: macOS names the calling thread only
+	pthread_setname_np(name.c_str());
+	#elif __unix__
 	pthread_t tid = pthread_self();
 	pthread_setname_np(tid, name.c_str());
 	#else

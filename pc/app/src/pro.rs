@@ -1,7 +1,8 @@
 //! Raven Suite Pro: whether this PC's supporter entitlement unlocks a feature of PSP-Connect.
 //!
 //! The Raven Suite hub keeps a signed note from its licence service in
-//! `%APPDATA%\Raven Suite\entitlement.json`; this reads it and checks it as Raven Suite's
+//! `%APPDATA%\Raven Suite\entitlement.json` (Linux: `$XDG_CONFIG_HOME/Raven Suite`, macOS:
+//! `~/Library/Application Support/Raven Suite`); this reads it and checks it as Raven Suite's
 //! `docs/entitlement.md` says: an Ed25519 signature over the payload's bytes with the service's
 //! public key built in here, the format's version, this PC's device ID, the dates, and the
 //! feature. Anything that does not hold is the free version, silently. Nothing here goes online.
@@ -74,8 +75,9 @@ impl Entitlement {
     }
 }
 
-/// The device ID for a machine ID: the first 16 bytes, as lowercase hex, of SHA-256 over
-/// `raven-suite-device:` and the machine ID in lowercase, without surrounding whitespace.
+/// The device ID for a machine ID (Windows' machine GUID, a Mac's platform UUID, Linux's
+/// machine-id): the first 16 bytes, as lowercase hex, of SHA-256 over `raven-suite-device:`
+/// and the machine ID in lowercase, without surrounding whitespace.
 pub fn device_from_machine_id(machine_id: &str) -> String {
     let text = format!("raven-suite-device:{}", machine_id.trim().to_ascii_lowercase());
     let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
@@ -105,10 +107,33 @@ fn machine_id() -> Option<String> {
     (status.is_ok() && !guid.trim().is_empty()).then_some(guid)
 }
 
-#[cfg(not(windows))]
+/// A Mac's platform UUID from what `ioreg -rd1 -c IOPlatformExpertDevice` prints: the line
+/// `"IOPlatformUUID" = "A5F4C9B2-…"`.
+pub fn platform_uuid_from_ioreg(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("\"IOPlatformUUID\"")?.trim_start().strip_prefix('=')?;
+        let value = rest.trim().strip_prefix('"')?.strip_suffix('"')?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// Linux's machine ID: `/etc/machine-id`, or `/var/lib/dbus/machine-id` when the first is
+/// missing or empty (given here as what each file holds, if it could be read).
+pub fn linux_machine_id(etc: Option<String>, dbus: Option<String>) -> Option<String> {
+    [etc, dbus].into_iter().flatten().map(|text| text.trim().to_string()).find(|id| !id.is_empty())
+}
+
+/// A Mac's platform UUID, as the hub reads it.
+#[cfg(target_os = "macos")]
 fn machine_id() -> Option<String> {
-    let read = |path: &str| std::fs::read_to_string(path).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-    read("/etc/machine-id").or_else(|| read("/var/lib/dbus/machine-id"))
+    let output = std::process::Command::new("/usr/sbin/ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output().ok()?;
+    platform_uuid_from_ioreg(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn machine_id() -> Option<String> {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    linux_machine_id(read("/etc/machine-id"), read("/var/lib/dbus/machine-id"))
 }
 
 /// This PC's device ID.
@@ -120,11 +145,10 @@ pub fn device_id() -> Option<String> {
 pub fn entitlement_path() -> Option<PathBuf> {
     #[cfg(windows)]
     let dir = std::env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    #[cfg(target_os = "macos")]
+    let dir = crate::unix::home().map(|home| home.join("Library").join("Application Support"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let dir = crate::unix::xdg_dir("XDG_CONFIG_HOME", &[".config"]);
     dir.map(|d| d.join("Raven Suite").join("entitlement.json"))
 }
 
@@ -201,5 +225,28 @@ mod tests {
         assert!(!e.unlocks("read.catalogs", DEVICE, EXPIRES), "expired");
         assert!(e.unlocks("read.catalogs", DEVICE, ISSUED - DAY), "a day of slack for the clock");
         assert!(!e.unlocks("read.catalogs", DEVICE, ISSUED - DAY - 1), "the clock was set back");
+    }
+
+    /// The machine IDs of macOS and Linux, read as the hub reads them: the same device ID.
+    #[test]
+    fn reads_the_machine_id_of_a_mac_and_of_linux() {
+        let output = r#"+-o J314sAP  <class IOPlatformExpertDevice, id 0x100000202, registered, matched, active, busy 0 (0 ms), retain 39>
+    {
+      "IOPlatformSerialNumber" = "XXXXXXXXXX"
+      "IOPlatformUUID" = "A5F4C9B2-3D6E-4F70-8A12-B3C4D5E6F708"
+      "model" = <"MacBookPro18,3">
+    }
+"#;
+        assert_eq!(platform_uuid_from_ioreg(output).as_deref(), Some("A5F4C9B2-3D6E-4F70-8A12-B3C4D5E6F708"));
+        assert_eq!(platform_uuid_from_ioreg("no such line"), None);
+        assert_eq!(platform_uuid_from_ioreg(r#"  "IOPlatformUUID" = """#), None);
+
+        let id = |etc: Option<&str>, dbus: Option<&str>| linux_machine_id(etc.map(String::from), dbus.map(String::from));
+        assert_eq!(id(Some("b08dfa6083e7567a1921a715000001fb\n"), Some("other")).as_deref(), Some("b08dfa6083e7567a1921a715000001fb"));
+        assert_eq!(id(None, Some("dbus-id\n")).as_deref(), Some("dbus-id"));
+        assert_eq!(id(Some("\n"), Some("dbus-id")).as_deref(), Some("dbus-id"));
+        assert_eq!(id(None, None), None);
+        // Capitals and the line's end do not change the device ID.
+        assert_eq!(device_from_machine_id("A5F4C9B2-3D6E-4F70-8A12-B3C4D5E6F708\n"), device_from_machine_id("a5f4c9b2-3d6e-4f70-8a12-b3c4d5e6f708"));
     }
 }

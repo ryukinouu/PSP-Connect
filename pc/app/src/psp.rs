@@ -1,4 +1,5 @@
-//! Finding the PSP's USB device, getting WinUSB onto it, and the HELLO handshake.
+//! Finding the PSP's USB device, making it usable (WinUSB on Windows, the udev rule on Linux),
+//! and the HELLO handshake.
 
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use pspconnect_link::frame::{self, HelloReply};
 
 use crate::console::ask_yes_no;
 use crate::driver;
+use crate::system::Os;
 use crate::usb::{self, UsbLink, PID_PLAIN, PID_SHARED, PID_WCID, PSP_VID};
 
 /// How long a connected device may stay without a driver before we offer to install one.
@@ -70,15 +72,26 @@ pub fn helper_main(args: &[String]) -> i32 {
 
 /// Offers to install WinUSB for the device (one administrator prompt), then waits
 /// for it to come back with the driver. `log` receives the lines worth keeping.
+/// On Linux it offers the udev rule instead.
 pub fn install_driver(log: &mut dyn FnMut(String), pid: u16, current: &str) -> Result<DeviceInfo> {
-    log(format!("WinUSB is not set up for the PSP yet (current driver: {current})."));
-    println!();
-    println!("PSP-Connect can set this up for you using WinUSB, the USB driver built into Windows.");
-    println!("Nothing is downloaded. Windows will ask for administrator permission once.");
-    if !ask_yes_no("Install the PSP USB driver now?") {
-        bail!("driver not installed (you chose not to)");
+    if cfg!(target_os = "linux") {
+        log(format!("This user may not open the PSP's USB device yet ({current})."));
+        println!();
+        println!("PSP-Connect can add the udev rule that allows it ({}).", usb::UDEV_RULES_PATH);
+        println!("Nothing is downloaded. The system will ask for the administrator's password once.");
+        if !ask_yes_no("Add the rule now?") {
+            bail!("USB access not set up (you chose not to)");
+        }
+    } else {
+        log(format!("WinUSB is not set up for the PSP yet (current driver: {current})."));
+        println!();
+        println!("PSP-Connect can set this up for you using WinUSB, the USB driver built into Windows.");
+        println!("Nothing is downloaded. Windows will ask for administrator permission once.");
+        if !ask_yes_no("Install the PSP USB driver now?") {
+            bail!("driver not installed (you chose not to)");
+        }
     }
-    match setup_winusb(pid) {
+    match setup_usb(pid) {
         Ok(msg) => log(format!("Driver install: {msg}")),
         Err(e) => {
             log(format!("Driver install failed: {e:#}"));
@@ -89,9 +102,22 @@ pub fn install_driver(log: &mut dyn FnMut(String), pid: u16, current: &str) -> R
     wait_for_winusb()
 }
 
-/// How to set the driver up by hand.
-pub const MANUAL_DRIVER_SETUP: &str = "Device Manager > the PSP device > Update driver > Browse my computer > \
-    Let me pick > Universal Serial Bus devices > WinUsb Device.";
+/// How to set the driver up by hand (on Linux: the rule).
+pub const MANUAL_DRIVER_SETUP: &str = crate::system::usb_setup_words(Os::current()).by_hand;
+
+/// Makes the PSP's USB device (product `pid`) usable by this program: WinUSB on Windows, the
+/// udev rule on Linux. Either asks for the administrator once. Returns the setup's report.
+pub fn setup_usb(pid: u16) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = pid;
+        crate::unix::install_udev_rules()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        setup_winusb(pid)
+    }
+}
 
 /// Sets up WinUSB for the PSP's USB device (product `pid`): Windows asks for administrator
 /// permission once, unless this program already has it. Returns the setup's report.
@@ -112,7 +138,8 @@ pub fn setup_winusb(pid: u16) -> Result<String> {
     }
 }
 
-/// After the driver setup: the device restarts with the new driver. Waits up to 10 s for it.
+/// After the driver setup: the device restarts with the new driver (on Linux: the system
+/// lets this user open it). Waits up to 10 s for it.
 pub fn wait_for_winusb() -> Result<DeviceInfo> {
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(250));
@@ -122,6 +149,9 @@ pub fn wait_for_winusb() -> Result<DeviceInfo> {
                 return Ok(d.clone());
             }
         }
+    }
+    if cfg!(target_os = "linux") {
+        bail!("the rule was installed but the PSP still cannot be opened; unplug and replug the cable, then try again")
     }
     bail!("the driver was installed but the PSP did not come back with it; unplug and replug the cable, then try again")
 }

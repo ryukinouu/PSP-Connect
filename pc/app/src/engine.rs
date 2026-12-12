@@ -24,6 +24,7 @@ use crate::psp::{self, Seen, DRIVER_GRACE};
 use crate::relay::Relay;
 use crate::server::{route_resolver, Route, LOBBY_PORT, RELAY_PORT};
 use crate::setup::{self, AppStatus, PluginState, PspDrive};
+use crate::system::{usb_setup_words, Os};
 use crate::usb::{self, UsbLink};
 
 /// What the PSP's memory stick needs, read while the PSP is in USB Connection mode.
@@ -115,9 +116,11 @@ pub enum Phase {
     Waiting { usb_mode: bool },
     /// The PSP is in USB Connection mode and its memory stick is mounted.
     MemoryStick(Memstick),
-    /// The PSP's game plugin is up; Windows is loading the driver for it.
+    /// The PSP's game plugin is up; Windows is loading the driver for it (Linux: giving the
+    /// device its rules).
     DriverLoading,
-    /// Windows has no WinUSB driver for the PSP: [`Command::InstallDriver`] sets it up.
+    /// Windows has no WinUSB driver for the PSP, or Linux does not let this user open it:
+    /// [`Command::InstallDriver`] sets that up.
     DriverNeeded { pid: u16, current: String },
     /// Doing what the user asked.
     Busy { title: String, detail: String },
@@ -535,6 +538,11 @@ impl Worker {
                 self.session(&info);
             }
             Some(Seen::Listed(info)) => {
+                // Linux lets this user open the device a moment after it appears, if a rule says so.
+                if cfg!(target_os = "linux") && self.driverless_since.get_or_insert_with(Instant::now).elapsed() < usb::ACCESS_GRACE {
+                    self.set_phase(Phase::DriverLoading);
+                    return;
+                }
                 let current = usb::driver_name(&info).unwrap_or_else(|| "none".into());
                 self.set_phase(Phase::DriverNeeded { pid: info.product_id(), current });
             }
@@ -645,21 +653,23 @@ impl Worker {
     }
 
     fn install_driver(&mut self, pid: u16) {
-        self.busy("Setting up the USB driver\u{2026}", "If Windows asks for permission, choose Yes.");
-        say(&format!("{}  Setting up WinUSB for the PSP ({:04X})", local_time(), pid));
-        let result = psp::setup_winusb(pid).and_then(|msg| {
+        let words = usb_setup_words(Os::current());
+        self.busy(words.busy.0, words.busy.1);
+        if cfg!(target_os = "linux") {
+            say(&format!("{}  Installing the udev rule for the PSP ({})", local_time(), usb::UDEV_RULES_PATH));
+        } else {
+            say(&format!("{}  Setting up WinUSB for the PSP ({:04X})", local_time(), pid));
+        }
+        let result = psp::setup_usb(pid).and_then(|msg| {
             say(&format!("  {msg}"));
             psp::wait_for_winusb()
         });
         match result {
             Ok(_) => {
                 self.set_notice(None);
-                self.toast("USB driver set up");
+                self.toast(words.done);
             }
-            Err(e) => self.set_notice(Some(format!(
-                "The USB driver was not set up: {e:#}. To do it by hand: {}",
-                psp::MANUAL_DRIVER_SETUP
-            ))),
+            Err(e) => self.set_notice(Some(format!("{}: {e:#}. To do it by hand: {}", words.failed, words.by_hand))),
         }
         // Look again now (a fresh grace period for Windows to load the driver).
         self.driverless_since = None;

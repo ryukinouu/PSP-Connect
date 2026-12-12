@@ -78,8 +78,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_numerics::Vector2;
 
-use crate::demo::Demo;
-use crate::view::{self, Action, Card, Dot, Footer, Row};
+use pspconnect::demo::{self, Demo, EntryKind};
+use pspconnect::view::{self, Action, Card, Dot, Footer, Row};
 
 #[path = "friends_paint.rs"]
 mod friends_paint;
@@ -696,16 +696,6 @@ struct App {
 }
 
 /// The join code box: an edit control on the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntryKind {
-    /// A join code.
-    Join,
-    /// A friend code, to add a friend.
-    Friend,
-    /// The name friends see.
-    Name,
-}
-
 struct Entry {
     kind: EntryKind,
     edit: HWND,
@@ -830,7 +820,7 @@ impl App {
         if let Some((t, _)) = &self.toast {
             p.toast(t);
         }
-        p.bar(&self.st, crate::friends_view::waiting(&self.fst), self.page);
+        p.bar(&self.st, pspconnect::friends_view::waiting(&self.fst), self.page);
         let hits = std::mem::take(&mut p.hits);
         let field = p.field;
         let drawn = unsafe { rt.EndDraw(None, None) };
@@ -1689,9 +1679,9 @@ fn parse_args(args: &[String]) -> Result<Start, String> {
                 Some(h) if !h.is_empty() => start = Start::Engine(Some(Mode::Remote(h.clone()))),
                 _ => return Err(format!("--server needs a host name or address.\n\n{USAGE}")),
             },
-            "--demo" => match it.next().and_then(|s| crate::demo::status(s)) {
+            "--demo" => match it.next().and_then(|s| demo::status(s)) {
                 Some(demo) => start = Start::Demo(demo, None),
-                None => return Err(format!("--demo needs one of: {}.\n\n{USAGE}", crate::demo::SCREENS)),
+                None => return Err(format!("--demo needs one of: {}.\n\n{USAGE}", demo::SCREENS)),
             },
             "--shot" => match (&mut start, it.next()) {
                 (Start::Demo(_, shot), Some(path)) if !path.is_empty() => *shot = Some(path.into()),

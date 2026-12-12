@@ -1,0 +1,36 @@
+[package]
+name = "psp-connect"
+version = "0.5.0"
+license = "GPL-3.0-or-later"
+description = "PSP-Connect: PSP ad hoc multiplayer over the internet, through the USB cable (the window for Linux and macOS)"
+authors = ["Mahir Hassan"]
+edition = "2021"
+publish = false
+
+# A package of its own, not one of pc/'s: that workspace builds for Windows in a container
+# without the web view's libraries.
+[workspace]
+
+[lib]
+name = "psp_connect_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# The engine, and what the window says in each state (pc/app). The Windows window (pc/app/src/bin/window)
+# draws the same.
+pspconnect = { path = "../../pc/app" }
+pspconnect-tunnel = { path = "../../pc/tunnel" }
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+# Copying the join and friend codes, and reading a pasted one.
+tauri-plugin-clipboard-manager = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# As pc/'s programs are built.
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

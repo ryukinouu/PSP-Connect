@@ -1,0 +1,300 @@
+name: Linux and macOS builds
+
+# Builds PSP-Connect for Linux (an AppImage) and macOS (one app for Apple silicon and Intel),
+# runs the tests on both, and for a tag v0.5.0 puts the two files into the release
+# connect-v0.5.0 in the public ryukinouu/raven-suite-releases, next to the Windows program,
+# which is put there by hand first (README: Releasing). With the secret RELEASES_TOKEN that
+# release may still be a draft, and is published once it has every file; without the secret
+# the two files stay with the run, to be uploaded by hand.
+#
+# The PSP's files are not built here. Every system's program has to carry the same ones, and a
+# usblink.prx built again differs by its build time, so they come from PSP-Connect-PSP.zip in
+# that release (`.\build.ps1 pspzip` makes it from the files the Windows program was built
+# with). A run started by hand takes the zip of the newest release that has one.
+#
+# Only on a tag, or when started by hand (Actions → Run workflow; on a tag that also publishes).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASES: ryukinouu/raven-suite-releases
+
+jobs:
+  version:
+    name: Version and PSP files
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # A tag v0.5.0 builds version 0.5.0, which the engine (pc/Cargo.toml) and the window
+      # (package.json, Cargo.toml and tauri.conf.json in desktop/) have to say too.
+      - name: Version
+        id: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pc/Cargo.toml | head -n 1)"
+          package="$(node -p "require('./desktop/package.json').version")"
+          cargo="$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/src-tauri/Cargo.toml | head -n 1)"
+          tauri="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
+          if [ "$package" != "$version" ] || [ "$cargo" != "$version" ] || [ "$tauri" != "$version" ]; then
+            echo "::error::pc/Cargo.toml says $version; in desktop/, package.json $package, Cargo.toml $cargo, tauri.conf.json $tauri."
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tagged="${GITHUB_REF_NAME#v}"
+            if ! echo "$tagged" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Release tags look like v0.5.0, not $GITHUB_REF_NAME."
+              exit 1
+            fi
+            if [ "$tagged" != "$version" ]; then
+              echo "::error::The tag is $GITHUB_REF_NAME, but the app's version is $version."
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # The PSP's files, as the Windows program of the release carries them. (A draft is read
+      # with RELEASES_TOKEN; this repository's own token sees published releases only.)
+      - name: PSP files
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN || github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          zip=PSP-Connect-PSP.zip
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="connect-v$VERSION"
+            if ! gh release download "$tag" --repo "$RELEASES" --pattern "$zip"; then
+              echo "::error::The release $tag in $RELEASES has no $zip. Publish the Windows program and the zip there first (README: Releasing)."
+              exit 1
+            fi
+          else
+            tags="$(gh release list --repo "$RELEASES" --limit 200 --json tagName,publishedAt \
+              --jq '[.[] | select(.tagName | startswith("connect-v"))] | sort_by(.publishedAt) | reverse | .[].tagName')"
+            for tag in $tags; do
+              if gh release download "$tag" --repo "$RELEASES" --pattern "$zip" 2> /dev/null; then break; fi
+            done
+            if [ ! -f "$zip" ]; then
+              echo "::error::No connect- release in $RELEASES has a $zip yet."
+              exit 1
+            fi
+          fi
+          echo "The PSP files of $tag:"
+          unzip -l "$zip"
+          for file in memstick/SEPLUGINS/atpro.prx memstick/kd/usblink.prx PSP/GAME/PSPConnectUSBTest/EBOOT.PBP; do
+            if ! unzip -l "$zip" "$file" > /dev/null; then echo "::error::$zip has no $file."; exit 1; fi
+          done
+          sha256sum "$zip"
+          echo "PSP files: \`$zip\` of \`$tag\`, SHA-256 \`$(sha256sum "$zip" | cut -d ' ' -f 1)\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psp-files
+          if-no-files-found: error
+          path: PSP-Connect-PSP.zip
+
+  linux:
+    name: Linux (AppImage)
+    needs: version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      # What Tauri 2 builds against (WebKitGTK 4.1, GTK 3), and Xvfb to start the app in.
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev \
+            patchelf file xvfb
+      - uses: actions/download-artifact@v4
+        with:
+          name: psp-files
+      # What the program is built with inside (pc/app/build.rs): the PSP's files and the game server.
+      - name: PSP files and game server
+        run: |
+          mkdir -p out
+          unzip -q PSP-Connect-PSP.zip -d out
+          bash pc/server/build-unix.sh out/server-linux
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            pc
+            desktop/src-tauri
+      # The second line starts the game server that was just built: it answers, stops, and ends
+      # with the program that started it when that program is killed.
+      - name: Engine tests
+        working-directory: pc
+        run: |
+          cargo test --workspace --locked
+          cargo test -p pspconnect --lib --locked -- --ignored --test-threads=1 bundled_server
+      - run: npm ci
+        working-directory: desktop
+      - name: Interface checks and tests
+        working-directory: desktop
+        run: npm run check && npm test
+      - name: Window tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: AppImage
+        working-directory: desktop
+        run: npm run bundle
+      # The AppImage starts on an X11 screen and stays up, its game server answers, and the
+      # server ends when the app is killed.
+      - name: The app starts
+        run: |
+          export APPIMAGE_EXTRACT_AND_RUN=1 XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          # shellcheck disable=SC2016 # the inner script expands its own variables
+          xvfb-run -a bash -c '
+            answers() { (exec 3<> /dev/tcp/127.0.0.1/27312) 2> /dev/null; }
+            out/PSP-Connect-linux-x86_64.AppImage > "$RUNNER_TEMP/app.log" 2>&1 &
+            pid=$!
+            sleep 15
+            if ! kill -0 $pid 2>/dev/null; then echo "::error::PSP-Connect ended within 15 seconds."; cat "$RUNNER_TEMP/app.log"; exit 1; fi
+            if ! answers; then echo "::error::The game server does not answer."; cat "$RUNNER_TEMP/app.log" "$XDG_DATA_HOME/PSP-Connect/PSP-Connect.log"; exit 1; fi
+            if ! pkill -KILL -x psp-connect; then echo "::error::No psp-connect process is running."; exit 1; fi
+            for _ in 1 2 3 4 5 6 7 8 9 10; do answers || break; sleep 1; done
+            if answers; then echo "::error::The game server outlived the app."; exit 1; fi
+            kill $pid 2>/dev/null || true
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          if-no-files-found: error
+          path: out/PSP-Connect-linux-x86_64.AppImage
+
+  macos:
+    name: macOS (Apple silicon and Intel)
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: psp-files
+      # The game server is one program for both kinds of Mac, as the app is.
+      - name: PSP files and game server
+        run: |
+          mkdir -p out
+          unzip -q PSP-Connect-PSP.zip -d out
+          bash pc/server/build-unix.sh out/server-macos
+          archs="$(lipo -archs out/server-macos/aemu_postoffice)"
+          echo "aemu_postoffice: $archs"
+          for arch in x86_64 arm64; do
+            case " $archs " in *" $arch "*) ;; *) echo "::error::The game server has no $arch part."; exit 1 ;; esac
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            pc
+            desktop/src-tauri
+      - name: Engine tests
+        working-directory: pc
+        run: |
+          cargo test --workspace --locked
+          cargo test -p pspconnect --lib --locked -- --ignored --test-threads=1 bundled_server
+      - run: npm ci
+        working-directory: desktop
+      - name: Window tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: App
+        working-directory: desktop
+        run: npm run bundle
+      # Both kinds of Mac in the one program, its version, and its (ad hoc) signature, which
+      # lets macOS offer "Open Anyway" for an app from outside the App Store. Then the app
+      # starts and stays up, its game server answers, and the server ends when the app is killed.
+      - name: Check the app
+        run: |
+          app="$(mktemp -d)"
+          ditto -x -k out/PSP-Connect-macos.zip "$app"
+          plist="$app/PSP-Connect.app/Contents/Info.plist"
+          program="$app/PSP-Connect.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          archs="$(lipo -archs "$program")"
+          echo "$program: $archs"
+          for arch in x86_64 arm64; do
+            case " $archs " in *" $arch "*) ;; *) echo "::error::The app has no $arch part."; exit 1 ;; esac
+          done
+          got="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          if [ "$got" != "${{ needs.version.outputs.version }}" ]; then echo "::error::The app says $got."; exit 1; fi
+          codesign --verify --deep --strict "$app/PSP-Connect.app"
+          answers() { (exec 3<> /dev/tcp/127.0.0.1/27312) 2> /dev/null; }
+          "$program" > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 15
+          log="$HOME/Library/Application Support/PSP-Connect/PSP-Connect.log"
+          if ! kill -0 $pid 2>/dev/null; then echo "::error::PSP-Connect ended within 15 seconds."; cat "$RUNNER_TEMP/app.log"; exit 1; fi
+          if ! answers; then echo "::error::The game server does not answer."; cat "$RUNNER_TEMP/app.log" "$log"; exit 1; fi
+          kill -KILL $pid
+          for _ in 1 2 3 4 5 6 7 8 9 10; do answers || break; sleep 1; done
+          if answers; then echo "::error::The game server outlived the app."; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          if-no-files-found: error
+          path: out/PSP-Connect-macos.zip
+
+  # A tag v0.5.0 puts the two files into connect-v0.5.0 in the public raven-suite-releases,
+  # which is where Raven Suite and people download PSP-Connect from. The release is there
+  # already: the PSP's files came from it. A file it has already (uploaded by hand) is left as
+  # it is, and a draft is published now that it is whole.
+  publish:
+    name: Publish
+    needs: [version, linux, macos]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: dist
+      - name: Release in raven-suite-releases
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          GH_REPO: ${{ env.RELEASES }}
+        run: |
+          tag="connect-$GITHUB_REF_NAME"
+          {
+            echo "Built for \`$tag\`:"
+            echo
+            echo '```'
+            (cd dist && sha256sum PSP-Connect-linux-x86_64.AppImage PSP-Connect-macos.zip)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::The RELEASES_TOKEN secret is not set: the two files are with this run (Artifacts), to be uploaded to $tag by hand (README: Releasing)."
+            exit 0
+          fi
+          have="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          for file in PSP-Connect-linux-x86_64.AppImage PSP-Connect-macos.zip; do
+            if echo "$have" | grep -qxF "$file"; then
+              echo "$tag has $file already: left as it is."
+            else
+              gh release upload "$tag" "dist/$file"
+            fi
+          done
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$tag" --draft=false --latest=false
+          fi

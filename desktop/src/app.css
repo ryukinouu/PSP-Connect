@@ -1,0 +1,75 @@
+/* The window's own global styles. Colours, type and buttons come from theme.css, which is
+   Raven Suite's (a copy of raven-suite's src/theme.css). */
+@import './theme.css';
+
+:root {
+  /* The app's colour in Raven Suite (its tile in the hub). */
+  --accent: #a78bfa;
+  /* The room left and right of what the window shows: less in a narrow window. */
+  --side: clamp(18px, 9.2vw, 70px);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  overflow: hidden;
+  user-select: none;
+  cursor: default;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+}
+::-webkit-scrollbar-thumb {
+  border: 4px solid transparent;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.13) padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / 0.24) padding-box;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+/* A box on the window's ground: the players, the chat, the friends, the footer's panel. */
+.panel {
+  border-radius: 8px;
+  background: rgb(255 255 255 / 0.05);
+}
+
+/* One line of text that is cut with an ellipsis when it does not fit. */
+.clip {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.amber {
+  color: var(--warn);
+}
+
+.mono {
+  font-family: 'Cascadia Mono', Consolas, 'DejaVu Sans Mono', Menlo, ui-monospace, monospace;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

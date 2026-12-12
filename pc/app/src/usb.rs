@@ -22,6 +22,17 @@ const LINK_CLASS: (u8, u8, u8) = (0xFF, 0x00, 0x00);
 /// 0x02D2 was seen on a PSP-3000; 0x01C8 is the older ID.
 pub const PIDS_PSP_MASS_STORAGE: [u16; 2] = [0x02D2, 0x01C8];
 
+/// Linux: the udev rules that let the person at the computer open the PSP's USB device, which
+/// only the administrator may otherwise. One file for the Raven Suite apps that use the PSP
+/// over USB (PSP-Projector and PSP-Controller install the same): /etc/udev/rules.d/70-raven-suite-psp.rules.
+pub const UDEV_RULES: &str = include_str!("../res/70-raven-suite-psp.rules");
+/// Where the rules go.
+pub const UDEV_RULES_PATH: &str = "/etc/udev/rules.d/70-raven-suite-psp.rules";
+
+/// Linux gives a device its rules a moment after it appears: how long a PSP that may not be
+/// opened yet is waited for before the app offers to install the rule.
+pub const ACCESS_GRACE: Duration = Duration::from_secs(2);
+
 /// Endpoints when the PSP is ours alone; next to PSP-Projector the bus driver numbers them, so
 /// they are read from the descriptors.
 const EP_OUT: u8 = 0x02;
@@ -220,19 +231,43 @@ pub fn psp_in_mass_storage_mode(devices: &[DeviceInfo]) -> bool {
     devices.iter().any(|d| d.vendor_id() == PSP_VID && PIDS_PSP_MASS_STORAGE.contains(&d.product_id()))
 }
 
-/// Name of the Windows driver bound to the device, if any (e.g. "WinUSB").
+/// Name of the Windows driver bound to the device, if any (e.g. "WinUSB"). Linux and macOS
+/// need none; on Linux it says instead whether this user may open the device.
 pub fn driver_name(info: &DeviceInfo) -> Option<String> {
     #[cfg(windows)]
     {
         info.driver().map(|s| s.to_string())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Some(if may_open(info) { "none needed" } else { "none needed, but no permission to open the device" }.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = info;
-        Some("(not Windows)".to_string())
+        Some("none needed".to_string())
     }
 }
 
+/// Linux: the device's file, which a program opens to talk to it.
+#[cfg(target_os = "linux")]
+pub fn device_node(info: &DeviceInfo) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/dev/bus/usb/{:03}/{:03}", info.busnum(), info.device_address()))
+}
+
+/// Linux: whether this user may open the device, as nusb will (to read and write). Opening its
+/// file asks nothing of the PSP.
+#[cfg(target_os = "linux")]
+pub fn may_open(info: &DeviceInfo) -> bool {
+    match std::fs::OpenOptions::new().read(true).write(true).open(device_node(info)) {
+        Ok(_) => true,
+        // Gone, or something else: let opening it say what.
+        Err(e) => e.kind() != std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// Whether this program can talk to the device: on Windows WinUSB has to be its driver, on Linux
+/// this user has to be allowed to open it (the udev rule); macOS asks for neither.
 pub fn has_winusb(info: &DeviceInfo) -> bool {
     #[cfg(windows)]
     {
@@ -242,9 +277,44 @@ pub fn has_winusb(info: &DeviceInfo) -> bool {
         }
         driver_name(info).map(|d| d.eq_ignore_ascii_case("winusb")).unwrap_or(false)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        may_open(info)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = info;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rules file is one for PSP-Projector, PSP-Connect and PSP-Controller, which each
+    /// install it: it has to stay the same in all three, to the byte.
+    #[test]
+    fn the_udev_rules_are_the_shared_file() {
+        let lines: Vec<&str> = UDEV_RULES.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "# Raven Suite: lets the person at this computer use a PSP over USB (PSP-Projector, PSP-Connect,",
+                "# PSP-Controller), and lets PSP-Controller make its virtual keyboard, mouse and controller.",
+                r#"SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="01c9", TAG+="uaccess""#,
+                r#"SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0de", TAG+="uaccess""#,
+                r#"SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0df", TAG+="uaccess""#,
+                r#"SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0e0", TAG+="uaccess""#,
+                r#"SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0c1", TAG+="uaccess""#,
+                r#"KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput""#,
+            ]
+        );
+        assert!(UDEV_RULES.ends_with("uinput\"\n") && !UDEV_RULES.contains('\r'));
+        // Every product ID the link uses is in it.
+        for pid in PIDS_LINK {
+            assert!(UDEV_RULES.contains(&format!(r#"ATTR{{idProduct}}=="{pid:04x}""#)), "{pid:04x}");
+        }
+        assert!(UDEV_RULES_PATH.ends_with("/70-raven-suite-psp.rules"));
     }
 }

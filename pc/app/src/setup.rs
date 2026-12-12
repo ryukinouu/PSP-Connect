@@ -20,7 +20,13 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    f.sync_all()?;
+    // Linux and macOS keep the folder's list of files back too.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        crate::unix::sync_dir(dir);
+    }
+    Ok(())
 }
 
 pub fn psp_files_embedded() -> bool {
@@ -34,18 +40,39 @@ pub struct PspDrive {
     pub ark4: bool,
 }
 
-pub fn find_psp_drives() -> Vec<PspDrive> {
+/// Where a memory stick may be mounted: Windows' drive letters, the removable drives Linux has
+/// mounted under /media, /run/media or /mnt, the volumes on or plugged into a Mac.
+fn volumes() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        (b'D'..=b'Z').map(|letter| PathBuf::from(format!("{}:\\", letter as char))).collect()
+    }
+    #[cfg(unix)]
+    {
+        crate::unix::volumes()
+    }
+}
+
+/// The memory sticks among `volumes`: those with a PSP folder.
+fn psp_drives_among(volumes: Vec<PathBuf>) -> Vec<PspDrive> {
     let mut drives = Vec::new();
-    if cfg!(windows) {
-        for letter in b'D'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            if root.join("PSP").is_dir() {
-                let ark4 = root.join("PSP").join("SAVEDATA").join("ARK_01234").is_dir();
-                drives.push(PspDrive { root, ark4 });
-            }
+    for root in volumes {
+        if root.join("PSP").is_dir() {
+            let ark4 = root.join("PSP").join("SAVEDATA").join("ARK_01234").is_dir();
+            drives.push(PspDrive { root, ark4 });
         }
     }
     drives
+}
+
+pub fn find_psp_drives() -> Vec<PspDrive> {
+    psp_drives_among(volumes())
+}
+
+/// A path as PLUGINS.TXT and the list of PSP-Connect's files write it (`SEPLUGINS/x.prx`, with
+/// `/` or `\`), under `base` the way this system writes paths.
+fn join_psp_path(base: &Path, rel: &str) -> PathBuf {
+    rel.split(['/', '\\']).filter(|part| !part.is_empty()).fold(base.to_path_buf(), |path, part| path.join(part))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,10 +170,10 @@ pub fn resolve_plugin_path(drive: &PspDrive, plugins_txt_dir: &Path, path: &str)
     let lower = path.to_ascii_lowercase();
     for prefix in ["ms0:/", "ef0:/"] {
         if lower.starts_with(prefix) {
-            return drive.root.join(path[prefix.len()..].replace('/', "\\"));
+            return join_psp_path(&drive.root, &path[prefix.len()..]);
         }
     }
-    plugins_txt_dir.join(path.replace('/', "\\"))
+    join_psp_path(plugins_txt_dir, path)
 }
 
 /// True if the module registers its own USB device driver (imports sceUsbBus_driver)
@@ -234,7 +261,7 @@ pub fn memstick_files_embedded() -> bool {
 }
 
 fn memstick_path(drive: &PspDrive, rel: &str) -> PathBuf {
-    drive.root.join(rel.replace('/', "\\"))
+    join_psp_path(&drive.root, rel)
 }
 
 /// Whether PSP-Connect's files on the memory stick match the ones built into this program.
@@ -603,8 +630,50 @@ mod tests {
     fn resolves_paths() {
         let d = PspDrive { root: PathBuf::from("D:\\"), ark4: true };
         let p = resolve_plugin_path(&d, Path::new("D:\\PSP\\SAVEDATA\\ARK_01234"), "ms0:/SEPLUGINS/a.prx");
-        assert_eq!(p, PathBuf::from("D:\\").join("SEPLUGINS\\a.prx"));
+        assert_eq!(p, PathBuf::from("D:\\").join("SEPLUGINS").join("a.prx"));
         let p = resolve_plugin_path(&d, Path::new("D:\\PSP\\SAVEDATA\\ARK_01234"), "leda.prx");
         assert_eq!(p, Path::new("D:\\PSP\\SAVEDATA\\ARK_01234").join("leda.prx"));
+        // Under a Linux or macOS mount, where a path is not written with `\`.
+        let d = PspDrive { root: PathBuf::from("/media/me/PSP"), ark4: true };
+        let p = resolve_plugin_path(&d, &d.root.join("SEPLUGINS"), "ef0:/seplugins/b.prx");
+        assert_eq!(p, d.root.join("seplugins").join("b.prx"));
+        let p = resolve_plugin_path(&d, &d.root.join("SEPLUGINS"), "more\\c.prx");
+        assert_eq!(p, d.root.join("SEPLUGINS").join("more").join("c.prx"));
+        assert_eq!(memstick_path(&d, "kd/aemu/atpro.prx"), d.root.join("kd").join("aemu").join("atpro.prx"));
+    }
+
+    /// A stand-in for a computer's mounted volumes: a stick with PSP-Connect set up through the
+    /// same calls the app makes, next to a volume that is no memory stick.
+    #[test]
+    fn sets_up_a_memory_stick_in_a_folder() {
+        let base = std::env::temp_dir().join(format!("pspconnect-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stick = base.join("media").join("me").join("PSP");
+        std::fs::create_dir_all(stick.join("PSP").join("SAVEDATA").join("ARK_01234")).unwrap();
+        std::fs::create_dir_all(stick.join("SEPLUGINS")).unwrap();
+        std::fs::create_dir_all(base.join("media").join("me").join("CAMERA").join("DCIM")).unwrap();
+        std::fs::write(stick.join("SEPLUGINS").join("PLUGINS.TXT"), "vsh, ms0:/SEPLUGINS/cxmb.prx, on\r\n").unwrap();
+
+        let drives = psp_drives_among(vec![base.join("media").join("me").join("CAMERA"), stick.clone()]);
+        assert_eq!(drives.len(), 1);
+        let drive = &drives[0];
+        assert!(drive.root == stick && drive.ark4);
+        assert_eq!(plugin_state(drive), PluginState::Missing);
+
+        install_memstick_files(drive).unwrap();
+        for (rel, bytes) in MEMSTICK_FILES {
+            assert_eq!(std::fs::read(join_psp_path(&stick, rel)).unwrap(), *bytes, "{rel}");
+        }
+        if memstick_files_embedded() {
+            assert_eq!(memstick_files_status(drive), AppStatus::UpToDate);
+        }
+        let txt = enable_plugin(drive).unwrap();
+        assert_eq!(txt, stick.join("SEPLUGINS").join("PLUGINS.TXT"));
+        assert_eq!(plugin_state(drive), PluginState::Enabled);
+        let text = std::fs::read_to_string(&txt).unwrap();
+        assert!(text.contains("cxmb.prx") && text.contains(PLUGIN_PATH));
+        hand_usb_back(drive).unwrap();
+        assert_ne!(plugin_state(drive), PluginState::Enabled);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

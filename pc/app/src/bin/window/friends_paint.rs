@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::HSTRING;
 
 use super::{copy_text, message, open, rect, with_app, App, EntryKind, Hit, Painter, AMBER, BLUE, GREEN, GREY, WHITE};
-use crate::friends_view::{self, Act, Banner, Page, Row};
+use pspconnect::friends_view::{self, Act, Banner, Page, Row};
 
 /// Raven Suite's Pro page.
 pub const PRO_PAGE: &str = "https://raven-suite.com/#pro";

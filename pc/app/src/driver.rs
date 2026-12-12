@@ -44,9 +44,11 @@ pub const GUID_PSPCONNECT: &str = "{3C7A1D58-6E2B-4F94-8B0D-7E5C9A1F2B64}";
 /// PSP-Projector's, as its own driver setup writes it.
 pub const GUID_PROJECTOR: &str = "{49D89562-EFF4-4CE7-8B19-5002D9D91B00}";
 
-#[cfg(not(windows))]
+/// Local date and time for report headers, e.g. "2026-12-07 16:10:44".
+#[cfg(unix)]
 pub fn local_time() -> String {
-    format!("{:?}", std::time::SystemTime::now())
+    let (year, month, day, hour, minute, second) = crate::unix::local_time();
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
 /// A connected device as Windows' device list sees it, whether or not a driver is loaded.

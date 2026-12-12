@@ -2,7 +2,8 @@
 
 `aemu_postoffice/` holds the server parts (relay, built-in adhocctl lobby, status page) of
 Kethen/aemu_postoffice (GPL-3.0). PSP-Connect bundles it as `server\aemu_postoffice.exe`, built for
-Windows by `build-windows.sh`.
+Windows by `build-windows.sh`, and as `server/aemu_postoffice`, built for Linux and macOS by
+`build-unix.sh` on the system it is for.
 
 | Upstream | Revision |
 |---|---|
@@ -20,3 +21,8 @@ server. The server stays compatible with that older client: upstream's public se
   is now `!= 1`.
 - `server_cpp/log.cpp`: flush after each log line. PSP-Connect sends the server's output to
   `server\server.log`; without the flush nothing reached the file until the server exited.
+- `server_cpp/common.cpp`, `set_thread_name`: macOS's `pthread_setname_np` takes the name only and
+  names the calling thread, so the call with two arguments does not compile there. A branch for
+  `__APPLE__` calls it that way. (`build-unix.sh` builds the macOS server with `-D__unix__=1`: Apple's
+  compiler does not define it, and upstream's code under it, the signal handlers and the limit on
+  open files, is right for macOS too.)

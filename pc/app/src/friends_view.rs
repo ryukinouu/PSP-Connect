@@ -1,11 +1,14 @@
-//! What the Friends page and the invite banners say: text only, so it is testable.
+//! What the Friends page and the invite banners say: text only, so it is the same in both
+//! windows and testable.
 
-use pspconnect::engine::{Phase, Status};
-use pspconnect::friends::{Friend, Status as Friends};
-use pspconnect::net::NetStatus;
+use serde::Serialize;
+
+use crate::engine::{Phase, Status};
+use crate::friends::{Friend, Status as Friends};
+use crate::net::NetStatus;
 
 /// What a button on a row does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Act {
     Invite,
     Ask,
@@ -13,7 +16,7 @@ pub enum Act {
     Cancel,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Button {
     pub label: &'static str,
     pub act: Act,
@@ -22,7 +25,7 @@ pub struct Button {
     pub locked: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Row {
     Section(String),
     Person {
@@ -38,7 +41,7 @@ pub enum Row {
     Note(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Page {
     /// Friends are off: what they are, and the button that switches them on.
     Off { title: &'static str, body: String, button: &'static str },
@@ -58,7 +61,7 @@ pub enum Page {
 }
 
 /// A banner over every page: an invite to join, or a friend asking to be invited.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Banner {
     Invite { id: String, join: String, text: String },
     Ask { from: String, text: String, can_invite: bool },
@@ -228,10 +231,10 @@ pub fn banners(fs: &Friends, st: &Status) -> Vec<Banner> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pspconnect::engine::{Game, Session};
-    use pspconnect::friends::{Ask, Invite, Me, Person, Synced};
+    use crate::engine::{Game, Session};
+    use crate::friends::{Ask, Invite, Me, Person, Synced};
     const CODE: &str = "PSPF-0000-TEST";
-    use pspconnect::net::{Hosting, Mode};
+    use crate::net::{Hosting, Mode};
     use std::collections::VecDeque;
     use std::time::Instant;
 

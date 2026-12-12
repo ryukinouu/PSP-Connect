@@ -19,7 +19,8 @@ path = "src/bin/pspconnect.rs"
 name = "pspconnect-usbtest"
 path = "src/bin/pspconnect-usbtest.rs"
 
-# The app window (Windows only; elsewhere it says so and exits).
+# The app window for Windows (elsewhere it says so and exits: the window for Linux and macOS is
+# desktop/, which uses this package's library).
 [[bin]]
 name = "PSP-Connect"
 path = "src/bin/window/main.rs"
@@ -41,6 +42,10 @@ base64 = "0.22"
 mainline = "5.4"
 ed25519-dalek = "2"
 curve25519-dalek = "4.1"
+
+[target.'cfg(unix)'.dependencies]
+# The mounted volumes on macOS, the lock file that says the app is running, the time (src/unix.rs).
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

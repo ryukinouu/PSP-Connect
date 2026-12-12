@@ -1,12 +1,17 @@
-//! What the window says in each state: text only, so it is the same everywhere and testable.
+//! What the window says in each state: text only, so it is the same in the Windows window
+//! (src/bin/window) and the one for Linux and macOS (desktop/), and testable. The few lines
+//! that name the system are given for each (`card_on`, `bar_text_on`).
 
-use pspconnect::chat::Who;
-use pspconnect::engine::{Memstick, Phase, Session, Status};
-use pspconnect::net::{Mode, NetStatus};
-use pspconnect::setup::{AppStatus, PluginState};
+use serde::Serialize;
+
+use crate::chat::Who;
+use crate::engine::{Memstick, Phase, Session, Status};
+use crate::net::{Mode, NetStatus};
+use crate::setup::{AppStatus, PluginState};
+use crate::system::Os;
 
 /// What the blue button does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Action {
     SetUpPsp,
     InstallDriver,
@@ -16,7 +21,7 @@ pub enum Action {
 }
 
 /// A status screen: title, explanation, and at most one action.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Card {
     pub title: String,
     pub body: String,
@@ -34,7 +39,7 @@ impl Card {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Dot {
     /// Connected.
     Green,
@@ -60,12 +65,18 @@ const SEP: &str = "   \u{00B7}   ";
 
 /// The short line in the top bar.
 pub fn bar_text(st: &Status) -> String {
+    bar_text_on(st, Os::current())
+}
+
+/// [`bar_text`] as the window for `os` says it.
+pub fn bar_text_on(st: &Status, os: Os) -> String {
     match &st.phase {
         Phase::Starting => "Starting".into(),
         Phase::Problem(p) => p.title.clone(),
         Phase::Waiting { usb_mode: false } => "No PSP".into(),
         Phase::Waiting { usb_mode: true } | Phase::MemoryStick(_) => "PSP in USB mode".into(),
         Phase::DriverLoading => "PSP found".into(),
+        Phase::DriverNeeded { .. } if os == Os::Linux => "No USB access".into(),
         Phase::DriverNeeded { .. } => "Driver missing".into(),
         Phase::Busy { .. } => "Working".into(),
         Phase::Connecting => "Connecting".into(),
@@ -98,15 +109,24 @@ fn first_sentence(e: &str) -> String {
     s
 }
 
-fn memstick_card(m: &Memstick) -> Card {
+fn memstick_card(m: &Memstick, os: Os) -> Card {
     if !m.embedded {
         return Card::new("PSP is in USB mode", "This build of PSP-Connect has no PSP files built in.");
     }
     if m.ready() {
         return Card::new(
             "This PSP is ready",
-            "Press \u{25CB} on the PSP to leave USB mode, then start a UMD or ISO game.\n\
-             It connects to PSP-Connect by itself.",
+            match os {
+                Os::Windows => {
+                    "Press \u{25CB} on the PSP to leave USB mode, then start a UMD or ISO game.\n\
+                     It connects to PSP-Connect by itself."
+                }
+                // These hold back what they write until a drive is ejected.
+                Os::Linux | Os::Macos => {
+                    "Eject the memory stick on this computer, press \u{25CB} on the PSP to leave USB mode, \
+                     then start a UMD or ISO game.\nIt connects to PSP-Connect by itself."
+                }
+            },
         );
     }
     let title = if m.files == AppStatus::Missing {
@@ -161,6 +181,11 @@ fn memstick_card(m: &Memstick) -> Card {
 
 /// The status screen, or None while connected (the window shows the players instead).
 pub fn card(st: &Status) -> Option<Card> {
+    card_on(st, Os::current())
+}
+
+/// [`card`] as the window for `os` says it.
+pub fn card_on(st: &Status, os: Os) -> Option<Card> {
     Some(match &st.phase {
         Phase::Starting => Card::new(
             if st.mode == Mode::Local || matches!(st.mode, Mode::Host { .. }) { "Starting the game server\u{2026}" } else { "Starting\u{2026}" },
@@ -178,17 +203,43 @@ pub fn card(st: &Status) -> Option<Card> {
              PSP-Connect connects to it by itself.\n\n\
              First time? Put the PSP in USB mode (Settings \u{2192} USB Connection) to set it up.",
         ),
-        Phase::Waiting { usb_mode: true } => {
-            Card::new("PSP is in USB mode", "Waiting for its memory stick to show up in Windows\u{2026}")
-        }
-        Phase::MemoryStick(m) => memstick_card(m),
-        Phase::DriverLoading => Card::new("PSP found", "Waiting for Windows to load its USB driver\u{2026}"),
-        Phase::DriverNeeded { .. } => Card::new(
-            "PSP found, but Windows has no driver for it yet",
-            "PSP-Connect can set up WinUSB, the USB driver that comes with Windows.\n\
-             Nothing is downloaded. Windows will ask for permission first.",
-        )
-        .with("Set up driver", Action::InstallDriver),
+        Phase::Waiting { usb_mode: true } => Card::new(
+            "PSP is in USB mode",
+            match os {
+                Os::Windows => "Waiting for its memory stick to show up in Windows\u{2026}",
+                // (not every Linux desktop mounts a drive by itself)
+                Os::Linux => {
+                    "Waiting for its memory stick to be mounted\u{2026}\n\
+                     If that does not happen by itself, open the memory stick in the file manager."
+                }
+                Os::Macos => "Waiting for its memory stick to show up in Finder\u{2026}",
+            },
+        ),
+        Phase::MemoryStick(m) => memstick_card(m, os),
+        Phase::DriverLoading => Card::new(
+            "PSP found",
+            match os {
+                Os::Windows => "Waiting for Windows to load its USB driver\u{2026}",
+                Os::Linux | Os::Macos => "Waiting for the system to let PSP-Connect use it\u{2026}",
+            },
+        ),
+        Phase::DriverNeeded { .. } => match os {
+            Os::Windows => Card::new(
+                "PSP found, but Windows has no driver for it yet",
+                "PSP-Connect can set up WinUSB, the USB driver that comes with Windows.\n\
+                 Nothing is downloaded. Windows will ask for permission first.",
+            )
+            .with("Set up driver", Action::InstallDriver),
+            Os::Linux => Card::new(
+                "PSP found, but this user may not use it yet",
+                "Linux lets only the administrator use a USB device until a rule says who else may.\n\
+                 PSP-Connect can add that rule for PSPs. Nothing is downloaded. \
+                 The system will ask for your password first.",
+            )
+            .with("Allow USB access", Action::InstallDriver),
+            // (macOS asks for no driver and no rule, so this does not come up there)
+            Os::Macos => Card::new("PSP found, but it cannot be used yet", "Unplug the PSP's cable and plug it in again."),
+        },
         Phase::Busy { title, detail } => Card::new(title, detail),
         Phase::Connecting => Card::new("Connecting\u{2026}", ""),
         Phase::Connected(_) => return None,
@@ -211,8 +262,17 @@ pub fn connected_text(s: &Session) -> (String, String) {
     ("PSP connected".into(), body)
 }
 
+/// What the menu calls [`Action::InstallDriver`], where the system has such a step.
+pub fn driver_menu_label(os: Os) -> Option<&'static str> {
+    match os {
+        Os::Windows => Some("Set up USB driver"),
+        Os::Linux => Some("Allow USB access"),
+        Os::Macos => None,
+    }
+}
+
 /// The panel at the bottom: hosting or joining.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Footer {
     /// A quiet line.
     Hint(String),
@@ -266,7 +326,7 @@ pub fn footer(st: &Status) -> Footer {
 }
 
 /// One line of the players list.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Row {
     /// Game name, and how many play it.
     Game(String, String),
@@ -304,7 +364,7 @@ pub fn rows(st: &Status) -> Vec<Row> {
 }
 
 /// One line of the room's chat.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Said {
     pub name: String,
     pub text: String,
@@ -326,9 +386,9 @@ pub fn chat(st: &Status) -> Vec<Said> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pspconnect::chat::Line;
-    use pspconnect::engine::{Game, Room};
-    use pspconnect::net::{Hosting, Joined, Problem};
+    use crate::chat::Line;
+    use crate::engine::{Game, Room};
+    use crate::net::{Hosting, Joined, Problem};
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -375,6 +435,48 @@ mod tests {
         let c = card(&status(Phase::MemoryStick(stick(AppStatus::UpToDate, PluginState::Enabled, &[])))).unwrap();
         assert_eq!(c.title, "This PSP is ready");
         assert!(c.action.is_none());
+    }
+
+    /// What names the system is said for each: nothing on Linux or macOS speaks of Windows,
+    /// and Windows' own lines are as they were.
+    #[test]
+    fn each_system_has_its_own_words() {
+        let phases = [
+            Phase::Waiting { usb_mode: true },
+            Phase::DriverLoading,
+            Phase::DriverNeeded { pid: 0xC0DE, current: "none".into() },
+            Phase::MemoryStick(stick(AppStatus::UpToDate, PluginState::Enabled, &[])),
+        ];
+        for phase in &phases {
+            let st = status(phase.clone());
+            for os in [Os::Linux, Os::Macos] {
+                let c = card_on(&st, os).unwrap();
+                let text = format!("{} {} {}", bar_text_on(&st, os), c.title, c.body);
+                assert!(!text.contains("Windows") && !text.contains("WinUSB") && !text.contains("driver"), "{os:?}: {text}");
+            }
+        }
+        let needed = status(Phase::DriverNeeded { pid: 0xC0DE, current: "none".into() });
+        let c = card_on(&needed, Os::Windows).unwrap();
+        assert_eq!(c.title, "PSP found, but Windows has no driver for it yet");
+        assert_eq!(c.action, Some(("Set up driver", Action::InstallDriver)));
+        assert_eq!(bar_text_on(&needed, Os::Windows), "Driver missing");
+        let c = card_on(&needed, Os::Linux).unwrap();
+        assert_eq!(c.action, Some(("Allow USB access", Action::InstallDriver)));
+        assert!(c.body.contains("password"));
+        assert_eq!(bar_text_on(&needed, Os::Linux), "No USB access");
+        assert!(card_on(&needed, Os::Macos).unwrap().action.is_none());
+        assert_eq!(driver_menu_label(Os::Windows), Some("Set up USB driver"));
+        assert_eq!(driver_menu_label(Os::Linux), Some("Allow USB access"));
+        assert_eq!(driver_menu_label(Os::Macos), None);
+
+        let usb = status(Phase::Waiting { usb_mode: true });
+        assert_eq!(card_on(&usb, Os::Windows).unwrap().body, "Waiting for its memory stick to show up in Windows\u{2026}");
+        assert!(card_on(&usb, Os::Linux).unwrap().body.contains("file manager"));
+        assert!(card_on(&usb, Os::Macos).unwrap().body.contains("Finder"));
+        let ready = status(Phase::MemoryStick(stick(AppStatus::UpToDate, PluginState::Enabled, &[])));
+        assert!(card_on(&ready, Os::Windows).unwrap().body.starts_with("Press"));
+        assert!(card_on(&ready, Os::Linux).unwrap().body.starts_with("Eject"));
+        assert!(card_on(&ready, Os::Macos).unwrap().body.starts_with("Eject"));
     }
 
     #[test]
