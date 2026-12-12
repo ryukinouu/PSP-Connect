@@ -26,3 +26,6 @@ server. The server stays compatible with that older client: upstream's public se
   `__APPLE__` calls it that way. (`build-unix.sh` builds the macOS server with `-D__unix__=1`: Apple's
   compiler does not define it, and upstream's code under it, the signal handlers and the limit on
   open files, is right for macOS too.)
+- `adhocctl/server_cpp/client.cpp`, `Client::Client`: the log line for an address that cannot be
+  parsed gave `printf`'s `%s` a `std::string`, which clang does not compile (and g++ only by
+  passing something else than text). It gets `ip.c_str()` now.
