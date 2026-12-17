@@ -49,7 +49,7 @@ CFLAGS += -DPSPCONNECT=1
 # sceUsbStart, sceUsbGetState: is the USB cable plugged in when the game starts?
 LIBS += -lpspusb
 OBJS += raven/rsui.o raven/rsfont.o
-hud.o: raven/hud_raven.inc raven/rsui.h
+hud.o: raven/hud_raven.inc raven/rsmenu.inc raven/rsui.h
 main.o: raven/rsui.h
 endif
 

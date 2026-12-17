@@ -1,18 +1,16 @@
 /*
- * This file is part of PSP-Connect.
+ * This file is part of PSP-Connect and of PSP-Calibrate.
  *
- * PSP-Connect is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * It is free software: you can redistribute it and/or modify it under the terms of the GNU
+ * General Public License as published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
  *
- * PSP-Connect is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+ * even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License
- * along with PSP-Connect. If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License along with it. If not,
+ * see <http://www.gnu.org/licenses/>.
  */
 
 // Drawing in Raven Suite's look, on top of a game's picture. See rsui.h.
@@ -85,8 +83,14 @@ static void ge_log(const char * text, u32 a, u32 b, u32 c)
 #include <pspsdk.h>
 #include <pspthreadman.h>
 #include <pspiofilemgr.h>
+#include <psputils.h>
 #include <psputilsforkernel.h>
 #include "systemctrl.h"
+
+// The menu's log (see ge_log)
+#ifndef RS_LOG_FILE
+#define RS_LOG_FILE "ms0:/pspconnect-menu.log"
+#endif
 
 // The game's picture is in video memory, which the GE writes without the processor's cache
 // knowing. Reading it back through the cache can give what was there before, so it is read
@@ -113,8 +117,8 @@ static void cache_write_all(const void * memory, unsigned int size)
 }
 
 // What the first lists did, for finding out how a PSP takes them. The lines are written only
-// if ms0:/pspconnect-menu.log is there already: put an empty file of that name on the memory
-// stick to get them. Each line is a write to the memory stick, so there are few of them, and
+// if RS_LOG_FILE is there already (PSP-Connect: ms0:/pspconnect-menu.log): put an empty file of
+// that name on the memory stick to get them. Each line is a write to the memory stick, so there are few of them, and
 // none between handing a list to the GE and seeing it done.
 static int ge_log_left = 40;
 static int ge_log_misses = 0;
@@ -130,7 +134,7 @@ static void ge_log(const char * text, u32 a, u32 b, u32 c)
 	ge_log_left--;
 	ge_log_lines++;
 	k1 = pspSdkSetK1(0);
-	file = sceIoOpen("ms0:/pspconnect-menu.log", PSP_O_WRONLY | PSP_O_APPEND, 0777);
+	file = sceIoOpen(RS_LOG_FILE, PSP_O_WRONLY | PSP_O_APPEND, 0777);
 	if(file < 0)
 	{
 		// No such file: nobody wants to know. (Asked three times: the first line comes when

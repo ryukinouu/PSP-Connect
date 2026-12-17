@@ -17,4 +17,4 @@ PSP_EBOOT_TITLE = PSP-Connect Menu Test
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
 
-hud.o: $(ATPRO)/raven/hud_raven.inc $(ATPRO)/raven/rsui.h
+hud.o: $(ATPRO)/raven/hud_raven.inc $(ATPRO)/raven/rsmenu.inc $(ATPRO)/raven/rsui.h

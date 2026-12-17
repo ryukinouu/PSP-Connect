@@ -10,7 +10,8 @@ memory, so everything is drawn here, once, and kept as small pictures of
   - three cuts of Raven Suite's typeface for the PSP (Atkinson Hyperlegible
     Next, the reader's ReaderSans, SIL Open Font License), ASCII only;
   - the buttons' symbols, arrows and a few small signs;
-  - PSP-Connect's tile from Raven Suite, in colour (tools/make_icon.py).
+  - Raven Suite's tile, the raven, in colour (tools/raven-suite-tile.png,
+    the hub's icon).
 
 DIR holds ReaderSans-Regular.ttf and ReaderSans-Bold.ttf; they are in the
 PSP-Journal repository (psp_reader/assets/fonts), which is where this looks
@@ -24,7 +25,6 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-import make_icon
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "psp" / "aemu" / "atpro" / "raven" / "rsfont.c"
@@ -209,9 +209,9 @@ def table(name, line, rise, first, glyphs):
 
 
 def tile_pixels():
-    """PSP-Connect's tile, as make_icon draws it: red, green, blue, cover for each pixel."""
-    rgba = make_icon.render(TILE, "connect")
-    return bytes(rgba)
+    """Raven Suite's tile, the hub's icon made small: red, green, blue, cover for each pixel."""
+    icon = Image.open(ROOT / "tools" / "raven-suite-tile.png").convert("RGBA")
+    return icon.resize((TILE, TILE), Image.LANCZOS).tobytes()
 
 
 def main():
@@ -224,11 +224,11 @@ def main():
         sys.exit(f"{args.fonts} has no {missing[0]}: give the folder of ReaderSans with --fonts")
 
     out = ["// Made by tools/make_hud_font.py: do not edit. The lettering, the symbols and the tile of",
-           "// PSP-Connect's in-game menu, as pictures of how much of each pixel is covered (four bits",
+           "// Raven Suite's in-game menu, as pictures of how much of each pixel is covered (four bits",
            "// a pixel, row after row).",
            "//",
            "// The lettering is Atkinson Hyperlegible Next, Copyright 2020 Braille Institute of America,",
-           "// Inc., under the SIL Open Font License 1.1 (raven/OFL.txt). The rest is PSP-Connect's.",
+           "// Inc., under the SIL Open Font License 1.1 (raven/OFL.txt). The rest is Raven Suite's.",
            "",
            '#include "rsui.h"',
            ""]
@@ -248,7 +248,7 @@ def main():
     total += used
     tile = tile_pixels()
     assert len(tile) == TILE * TILE * 4
-    out += [f"// PSP-Connect's tile, {TILE} x {TILE}: red, green, blue and cover of each pixel",
+    out += [f"// Raven Suite's tile, {TILE} x {TILE}: red, green, blue and cover of each pixel",
             f"const unsigned char rs_tile[{TILE} * {TILE} * 4] = {{", c_bytes(tile), "};", ""]
     total += len(tile)
     out.append("// The corners of panels: how much of each pixel is covered, for every radius")
@@ -268,7 +268,7 @@ def main():
         args.preview.parent.mkdir(parents=True, exist_ok=True)
         sheet = Image.new("L", (520, 40 * len(FACES) + 40), 0)
         y = 4
-        sample = "PSP-Connect  The quick brown fox, 0123456789 !?.,"
+        sample = "Raven Suite  The quick brown fox, 0123456789 !?.,"
         for name, (line, rise, glyphs) in faces.items():
             x = 4
             for ch in sample:

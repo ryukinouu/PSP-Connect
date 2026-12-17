@@ -67,6 +67,10 @@ int hud_on = 0;
 // How long START has been held in the menu, towards leaving the game, in microseconds:
 // the menu shows it (raven/hud_raven.inc)
 unsigned int hud_exit_held = 0;
+// The chat in the menu is open (SELECT), and what the menu reads before it opens
+// (raven/hud_raven.inc)
+extern int raven_chat_open;
+void raven_menu_opening(void);
 #endif
 
 // Render-Wait State Flag
@@ -3198,6 +3202,10 @@ int input_thread(SceSize args, void * argp)
 		// Home Button pressed (and not pressing exit button)
 		if(!is_ark_standalone() && !is_exit_button_pressed && (prev_buttons & PSP_CTRL_HOME) == 0 && (curr_buttons & PSP_CTRL_HOME) != 0)
 		{
+			#ifdef PSPCONNECT
+			if(!hud_on) raven_menu_opening();
+			else raven_chat_open = 0;
+			#endif
 			// Enable or Disable GUI Overlay
 			hud_on = !hud_on;
 		}
@@ -3208,6 +3216,10 @@ int input_thread(SceSize args, void * argp)
 			(curr_buttons & PSP_CTRL_LTRIGGER) != 0 &&
 			(curr_buttons & PSP_CTRL_RTRIGGER) != 0
 		){
+			#ifdef PSPCONNECT
+			if(!hud_on) raven_menu_opening();
+			else raven_chat_open = 0;
+			#endif
 			hud_on = !hud_on;
 		}
 

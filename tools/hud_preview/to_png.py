@@ -6,7 +6,7 @@
 The default folder is out/hud-preview. With --scale each pixel becomes N by N.
 With --sheet the pictures named after --of (as "06-room-chat") are also put side by side, two in
 a row, into FILE at their own size: docs/menu.png, the README's picture, is made like that from
-03-online, 06-room-chat, 11-quitting and 19-notice-lobby.
+04-room, 06-room-chat, 11-quitting and 19-notice-lobby.
 Needs only Python 3.
 """
 

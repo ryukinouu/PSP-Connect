@@ -74,7 +74,13 @@ static char * keyphrases[KEYPHRASE_COUNT] = {
 	"A", "B", "C", "D", "E", "F", "G", "H",
 	"I", "J", "K", "L", "M", "N", "O", "P",
 	"Q", "R", "S", "T", "U", "V", "W", "X",
-	"Y", "Z", "!", "?", ".", ",", "\x80", "SPACE"
+	"Y", "Z", "!", "?", ".", ",",
+#ifdef PSPCONNECT
+	"CAPS",	// capitals on and off (raven/hud_raven.inc)
+#else
+	"\x80",
+#endif
+	"SPACE"
 };
 
 // Chat Line Buffer
@@ -154,7 +160,17 @@ void drawInfo(CANVAS * canvas)
 				drawSmallFont(canvas, ":", HORIZONTAL_PADDING + FONT_WIDTH * NICKNAME_TRUNCATE, VERTICAL_PADDING + FONT_WIDTH * (i+1) + 5, RGB_8888(0xFF, 0xFF, 0xFF));
 				
 				// Print 63-Character Text Message
+				#ifdef PSPCONNECT
+				{
+					// (kept as it was written: in the letters of this font only here)
+					char fixedmessage[CHAT_TRUNCATE + 1];
+					int k = 0; for(; k < CHAT_TRUNCATE && chatlog[i].message[k] != 0; k++) fixedmessage[k] = convertChar((uint8_t)chatlog[i].message[k]);
+					fixedmessage[k] = 0;
+					drawSmallFont(canvas, fixedmessage, HORIZONTAL_PADDING + FONT_WIDTH * NICKNAME_TRUNCATE + FONT_WIDTH, VERTICAL_PADDING + FONT_WIDTH * (i+1) + 5, chatlog[i].color);
+				}
+				#else
 				drawSmallFont(canvas, chatlog[i].message, HORIZONTAL_PADDING + FONT_WIDTH * NICKNAME_TRUNCATE + FONT_WIDTH, VERTICAL_PADDING + FONT_WIDTH * (i+1) + 5, chatlog[i].color);
+				#endif
 			}
 			
 			// Fixed Chat Line Buffer
@@ -358,12 +374,14 @@ void addChatLog(char * nickname, char * text)
 		storage->sender[i] = convertChar((uint8_t)storage->sender[i]);
 	}
 	
+	#ifndef PSPCONNECT
 	// Fix Message
 	for(i = 0; i < strlen(storage->message); i++)
 	{
 		// Fix Character
 		storage->message[i] = convertChar((uint8_t)storage->message[i]);
 	}
+	#endif
 	
 	// Set Message Color
 	storage->color = RGB_8888(0xFF, 0xFF, 0xFF);
@@ -472,6 +490,16 @@ void handleKeyEvent(uint32_t prev, uint32_t curr)
 		// Connected to Server
 		if(connected_to_prometheus)
 		{
+			#ifdef PSPCONNECT
+			// The chat is closed: SELECT opens it, and nothing is written until then
+			// (raven/hud_raven.inc)
+			if(!raven_chat_open)
+			{
+				if((prev & PSP_CTRL_SELECT) == 0 && (curr & PSP_CTRL_SELECT) != 0) raven_chat_open = 1;
+				return;
+			}
+			#endif
+
 			// Select Down
 			if(!is_delete_button_pressed && (prev & PSP_CTRL_SELECT) == 0 && (curr & PSP_CTRL_SELECT) != 0)
 			{
@@ -588,11 +616,19 @@ void handleKeyEvent(uint32_t prev, uint32_t curr)
 				keyphraseindex += BUTTON_MAPPINGS_ON_SCREEN * phrasepackage;
 				
 				// Add Letter to Text
+				#ifdef PSPCONNECT
+				if(keyphraseindex < 31) raven_chat_key(keyphraseindex);
+				#else
 				if(keyphraseindex < 31 && strlen(chatline) < CHAT_TRUNCATE) strcpy(chatline + strlen(chatline), keyphrases[keyphraseindex]);
+				#endif
 				
 				// Put Space Symbol
 				else if(keyphraseindex == 31 && strlen(chatline) < CHAT_TRUNCATE) strcpy(chatline + strlen(chatline), " ");
 			}
+			#ifdef PSPCONNECT
+			// An emptied line is a new message, which starts with a capital
+			raven_caps_follow();
+			#endif
 		}
 	}
 }

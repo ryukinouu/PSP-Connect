@@ -8,10 +8,9 @@ Status: Phase 4 built: one PC hosts, friends join over the internet with a join 
 support with UPnP), or with one click from an invite (friends and invites since 0.4.0). Tested with a
 friend's PC: hosting, joining, friends and invites (2026-12-10).
 Runs next to PSP-Projector (0.3.0 or newer): both share the PSP's USB port.
-Plug the USB cable in before starting a game. In the source, the PSP plugin now stays out of a
-game started without it entirely: it unloads itself, and the game's memory, its own ad-hoc play,
-the HOME menu and sleep are as without PSP-Connect. The released PSP files are still those of
-0.4.1 and do not have this yet, because it has not been tried on a real PSP.
+Plug the USB cable in before starting a game. The PSP plugin stays out of a game started without
+it entirely (since 1.2.0): it unloads itself, and the game's memory, its own ad-hoc play, the HOME
+menu and sleep are as without PSP-Connect.
 For Windows, and since 0.5.0 for [Linux and macOS](#linux-and-macos).
 
 ## Build
@@ -95,12 +94,16 @@ On Linux and macOS `--demo SCREEN` shows the same screens in the window (there i
 
 ## The in-game menu
 
-In a game, the PS button (HOME on a PSP-1000 or 2000) opens PSP-Connect's menu over the game: whether
-you are online, who is in the room, the chat with the players there, and the PSP's clock, battery and
-volume. The same button closes it; holding START for three seconds quits the game. While the menu is
-closed, a small notice at the bottom of the screen tells of a new message.
+In a game, the PS button (HOME on a PSP-1000 or 2000) opens Raven Suite's menu over the game: a bar
+for each of the suite's plugins in the game (Connect's says whether you are online and how many are in
+the room; Calibrate and Project show when they are on), the game's name and the volume, and the PSP's
+clock and battery. In a room, SELECT opens the chat with the players there. A message starts with a
+capital and goes on in small letters; the Caps key (L + R + CROSS) switches capitals on and off. The
+PS button closes the menu; holding START for three seconds quits the game. While the menu is closed, a
+small notice at the bottom of the screen tells of a new message. In other games, PSP-Calibrate shows
+the same menu without the chat.
 
-![The menu: online, in a room, quitting, and the notice](docs/menu.png)
+![The menu: in a room, the chat, quitting, and the notice](docs/menu.png)
 
 The window on the PC shows the room's chat too, under the list of players, while a PSP is connected:
 what is written on this PSP and what the others in the room write. The app reads it out of the PSP's
@@ -110,7 +113,9 @@ game server allows chat: the one PSP-Connect starts does since 0.2.1 (aemu's own
 the server then answers "Chat is disabled"). `python tools/chat_test.py` tries it with two pretended
 PSPs and the built game server; `PSP-Connect.exe --demo chat` shows the window with a sample chat.
 
-The menu is aemu's, in Raven Suite's look (`psp/aemu/atpro/raven/`): what the buttons do is unchanged.
+The menu is aemu's, in Raven Suite's look (`psp/aemu/atpro/raven/`; `rsmenu.inc`, `rsui.c`, `rsui.h`
+and `rsfont.c` are the same in PSP-Calibrate): what the buttons do is aemu's, except that the chat
+opens with SELECT and has small letters and a Caps key where aemu's has a heart.
 The PSP's graphics chip draws the veil over the game and every filled area, the processor only the
 lettering, so that a game keeps its speed while the menu is open. Two tests draw it without a PSP:
 

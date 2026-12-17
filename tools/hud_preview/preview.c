@@ -42,6 +42,36 @@ static int ge_stuck = 0;
 static int model = 8;
 
 int is_ark_standalone() { return standalone; }
+
+// The chat in the menu (raven/hud_raven.inc)
+extern int raven_chat_open, raven_caps;
+const char * raven_test_chat_line(void);
+void raven_menu_opening(void);
+
+// The suite's other plugins in the game, and the game's PARAM.SFO (raven/rsmenu.inc)
+static int calibrate = 1;	// -1 not there, 0 not calibrated, 1 correcting
+static int projector = 1;
+int rs_test_module(const char * name) { return strcmp(name, "PSPProjector") == 0 && projector; }
+int rs_test_calibrate(void) { return calibrate; }
+const char * rs_test_image(void) { return NULL; }
+int rs_test_sfo(char * buffer, int size)
+{
+	// Two entries, DISC_ID and TITLE, with the marks a title often has (they are left out)
+	static const char title[] = "Monster Hunter\xC2\xAE Freedom Unite\xE2\x84\xA2";
+	static const char id[] = "ULUS10391";
+	int keys = 20 + 2 * 16, values = keys + 16, at = values;
+	(void)size;
+	memset(buffer, 0, 256);
+	memcpy(buffer, "\0PSF", 4);
+	buffer[4] = 1; buffer[5] = 1;
+	buffer[8] = (char)keys; buffer[12] = (char)values; buffer[16] = 2;
+	memcpy(buffer + keys, "DISC_ID\0TITLE", 14);
+	buffer[20] = 0; buffer[24] = sizeof(id); buffer[32] = 0;
+	buffer[36] = 8; buffer[40] = sizeof(title); buffer[48] = (char)(sizeof(id) + 7);
+	memcpy(buffer + at, id, sizeof(id));
+	memcpy(buffer + at + sizeof(id) + 7, title, sizeof(title));
+	return 256;
+}
 int sceKernelGetSystemTime(SceKernelSysClock * time) { time->low = (u32)now; time->hi = (u32)(now >> 32); return 0; }
 s64 sceKernelGetSystemTimeWide(void) { return now; }
 int sceKernelGetModel(void) { return model; }
@@ -350,15 +380,24 @@ static void tap(u32 held, u32 button)
 	event(held | button, held);
 }
 
-// Writes a text with the buttons, as a player would
+// Writes a text with the buttons, as a player would: the Caps key (L + R + CROSS, '^' here)
+// first where a letter is not in the case the keyboard writes
 static void type(const char * text)
 {
-	static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!?.,\x80 ";
+	static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!?.,^ ";
 	static const u32 button[8] = { PSP_CTRL_UP, PSP_CTRL_LEFT, PSP_CTRL_DOWN, PSP_CTRL_RIGHT, PSP_CTRL_TRIANGLE, PSP_CTRL_SQUARE, PSP_CTRL_CROSS, PSP_CTRL_CIRCLE };
 	static const u32 held[4] = { 0, PSP_CTRL_LTRIGGER, PSP_CTRL_RTRIGGER, PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER };
 	for(; *text != 0; text++)
 	{
-		const char * at = strchr(letters, *text);
+		char c = *text;
+		const char * at;
+		if((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+		{
+			int capital = (c <= 'Z');
+			if(raven_caps != capital) type("^");
+			if(!capital) c = (char)(c - ('a' - 'A'));
+		}
+		at = strchr(letters, c);
 		if(at == NULL) continue;
 		event(0, held[(at - letters) / 8]);
 		tap(held[(at - letters) / 8], button[(at - letters) % 8]);
@@ -477,7 +516,7 @@ static void still(const char * name, void (* change)(void))
 
 static void change_caret(void) { now += 600000; }
 static void change_letter(void) { type("K"); }
-static void change_message(void) { addChatLog("NOVA", "BACK IN A MINUTE"); }
+static void change_message(void) { addChatLog("NOVA", "Back in a minute"); }
 static void change_page(void) { event(0, PSP_CTRL_RTRIGGER); }
 static void change_hold(void) { hud_exit_held = 1400000; }
 
@@ -502,41 +541,83 @@ int main(int argc, char ** argv)
 	// The game alone, to compare with
 	game(&p, 0);
 	save(&p, folder, "00-game");
+	raven_menu_opening();
 
 	// Not in a room
 	onlinemode = 0;
 	shot("01-offline", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
 	onlinemode = 1;
 	setReceptionPercentage(0);
+	calibrate = 0;
 	shot("02-not-online-yet", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
 	setReceptionPercentage(100);
+	calibrate = -1;
+	projector = 0;
 	shot("03-online", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
+	calibrate = 1;
 
-	// In a room, nothing said yet
+	// In a room, nothing said yet: the menu, and the chat behind SELECT. Until it is open the
+	// buttons write nothing.
 	setConnectionStatus(1);
 	setUserCount(1);
-	shot("04-room-empty", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
+	shot("04-room", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
+	type("AB");
+	if(raven_chat_open) fail("the chat opened without SELECT", "04-room");
+	event(0, PSP_CTRL_SELECT);
+	event(PSP_CTRL_SELECT, 0);
+	if(!raven_chat_open) fail("SELECT did not open the chat", "04-room");
+	shot("04b-room-empty", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
 
-	// Joining a room while the game's picture stands still: the card has to go
+	// Capitals: a message's first letter, then small ones; the Caps key switches them
+	tap(0, PSP_CTRL_UP);
+	tap(0, PSP_CTRL_UP);
+	type("^");
+	tap(0, PSP_CTRL_LEFT);
+	tap(0, PSP_CTRL_LEFT);
+	if(strcmp(raven_test_chat_line(), "AaBB") != 0) fail("not a capital first, then small letters, then the Caps key's", raven_test_chat_line());
+	tap(0, PSP_CTRL_SELECT);
+	tap(0, PSP_CTRL_SELECT);
+	tap(0, PSP_CTRL_LEFT);
+	if(strcmp(raven_test_chat_line(), "AaB") != 0) fail("Caps did not stay on", raven_test_chat_line());
+	clear_line();
+	tap(0, PSP_CTRL_LEFT);
+	tap(0, PSP_CTRL_LEFT);
+	if(strcmp(raven_test_chat_line(), "Bb") != 0) fail("a cleared line did not start with a capital", raven_test_chat_line());
+	tap(0, PSP_CTRL_SELECT);
+	tap(0, PSP_CTRL_SELECT);
+	type("^");
+	tap(0, PSP_CTRL_LEFT);
+	tap(0, PSP_CTRL_LEFT);
+	if(strcmp(raven_test_chat_line(), "bb") != 0) fail("Caps did not take the first capital away", raven_test_chat_line());
+	clear_line();
+	type("Give me a sec. OK?");
+	if(strcmp(raven_test_chat_line(), "Give me a sec. OK?") != 0) fail("not written as typed", raven_test_chat_line());
+	clear_line();
+	if(!raven_caps) fail("an emptied line does not start with a capital", "04b-room-empty");
+
+	// Joining a room while the game's picture stands still: what Connect's bar says changes.
+	// (Leaving the room closed the chat.)
 	setConnectionStatus(0);
 	game(&p, 0);
 	canvas = canvas_of(&p);
 	drawInfo(&canvas);
+	if(raven_chat_open) fail("the chat stayed open out of the room", "05-joined-on-a-still-picture");
 	setConnectionStatus(1);
 	drawInfo(&canvas);
 	guard("05-joined-on-a-still-picture");
 	save(&p, folder, "05-joined-on-a-still-picture");
+	tap(0, PSP_CTRL_SELECT);
 
 	// A chat
 	setUserCount(3);
-	addChatLog("NOVA", "READY WHEN YOU ARE");
-	type("GIVE ME A SEC");
+	addChatLog("NOVA", "Ready when you are");
+	type("Give me a sec");
 	tap(0, PSP_CTRL_START);
-	addChatLog("KAI", "I WILL HOST. SAME ROOM AS LAST TIME?");
+	addChatLog("KAI", "I will host. Same room as last time?");
 	addChatLog("", "THE LOBBY RESTARTS AT MIDNIGHT");
-	addChatLog("NOVA", "OK \x80");
+	addChatLog("NOVA", "Ok \x80");
 	addChatLog("SYS", "A NEW PLAYER HAS JOINED THE ROOM. DO YOU WANT TO CONTINUE?");
-	type("ON MY WAY");
+	type("On my way");
 	now = 61000000;
 	event(0, PSP_CTRL_LTRIGGER);
 	shot("06-room-chat", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
@@ -556,7 +637,7 @@ int main(int argc, char ** argv)
 
 	// The last set of letters, a long line, a full chat
 	clear_line();
-	type("THIS LINE IS LONGER THAN THE FIELD IT IS WRITTEN IN, SO ITS END");
+	type("This line is longer than the field it is written in, so its end");
 	for(i = 0; i < 4; i++) addChatLog("WWWWWWWW", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW");
 	now = 62000000;
 	event(0, PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER);
@@ -567,9 +648,11 @@ int main(int argc, char ** argv)
 	battery = 78;
 	now += 6000000;
 
-	// START held towards leaving the game
+	// START held towards leaving the game, in the chat and out of it
 	clear_line();
 	hud_exit_held = 1900000;
+	shot("11-quitting-chat", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
+	raven_chat_open = 0;
 	shot("11-quitting", PSP_DISPLAY_PIXEL_FORMAT_8888, 1, 0);
 	hud_exit_held = 0;
 

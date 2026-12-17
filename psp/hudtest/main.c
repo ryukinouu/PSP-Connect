@@ -63,6 +63,14 @@ int is_ark_standalone() { return 0; }
 int sceKernelGetModel(void) { return 8; }
 int sceImposeGetParam(int param) { (void)param; return 21; }
 
+// Raven Suite's menu: the suite's other plugins (Calibrate is in the game), the game's name,
+// and the chat, opened as SELECT does
+int rs_test_module(const char * name) { (void)name; return 0; }
+int rs_test_calibrate(void) { return 1; }
+int rs_test_sfo(char * buffer, int size) { (void)buffer; (void)size; return 0; }
+const char * rs_test_image(void) { return NULL; }
+extern int raven_chat_open;
+
 // ---- the menu's test hooks: here the PSP is (PPSSPP's) real one ----
 
 void * rs_test_pixels(void * buffer) { return (void *)((u32)buffer | 0x40000000); }
@@ -222,6 +230,7 @@ int main(void)
 	setReceptionPercentage(100);
 	setConnectionStatus(1);
 	setUserCount(2);
+	raven_chat_open = 1;
 	addChatLog("NOVA", "READY WHEN YOU ARE");
 	addChatLog("ME", "GIVE ME A SEC");
 	addChatLog("", "THE LOBBY RESTARTS AT MIDNIGHT");

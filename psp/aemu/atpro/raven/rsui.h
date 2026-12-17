@@ -1,22 +1,20 @@
 /*
- * This file is part of PSP-Connect.
+ * This file is part of PSP-Connect and of PSP-Calibrate.
  *
- * PSP-Connect is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * It is free software: you can redistribute it and/or modify it under the terms of the GNU
+ * General Public License as published by the Free Software Foundation, either version 3 of
+ * the License, or (at your option) any later version.
  *
- * PSP-Connect is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+ * even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
  * GNU General Public License for more details.
  *
- * You should have received a copy of the GNU General Public License
- * along with PSP-Connect. If not, see <http://www.gnu.org/licenses/>.
+ * You should have received a copy of the GNU General Public License along with it. If not,
+ * see <http://www.gnu.org/licenses/>.
  */
 
 // Drawing in Raven Suite's look, on top of a game's picture: a veil over the game, panels with
-// round corners, smooth lettering. Used by the in-game menu (hud_raven.inc).
+// round corners, smooth lettering. Used by Raven Suite's in-game menu (rsmenu.inc).
 //
 // Everything goes straight into the picture the game is about to show, in whichever of the
 // PSP's four pixel formats that is.
@@ -146,7 +144,7 @@ int rs_open(RsScreen * screen, const CANVAS * canvas);
 void rs_ge_memory(void * memory, unsigned int size);
 
 // A line for the menu's log, with three numbers (see ge_log in rsui.c: written only if
-// ms0:/pspconnect-menu.log is there already, and only the first few).
+// RS_LOG_FILE is there already, and only the first few).
 void rs_log(const char * text, u32 a, u32 b, u32 c);
 // How many lines were written so far (writing one takes long: what is timed leaves those out)
 unsigned int rs_log_lines(void);
@@ -189,7 +187,7 @@ int rs_width(const RsFont * font, const char * text);
 // One of the signs, with its left top at (x, y)
 void rs_sign(RsScreen * screen, int sign, int x, int y, u32 color, u32 under);
 
-// PSP-Connect's tile from Raven Suite
+// Raven Suite's tile, the raven
 void rs_tile_at(RsScreen * screen, int x, int y, u32 under);
 
 // A mark is four pixels of a panel that differ from it by the smallest step a pixel can make:
