@@ -22,6 +22,7 @@ pub mod pro;
 pub mod psp;
 pub mod reach;
 pub mod relay;
+pub mod rooms;
 pub mod server;
 pub mod setup;
 pub mod streamtest;

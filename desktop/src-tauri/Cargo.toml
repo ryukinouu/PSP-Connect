@@ -1,6 +1,6 @@
 [package]
 name = "psp-connect"
-version = "1.2.0"
+version = "1.3.0"
 license = "GPL-3.0-or-later"
 description = "PSP-Connect: PSP ad hoc multiplayer over the internet, through the USB cable (the window for Linux and macOS)"
 authors = ["Mahir Hassan"]

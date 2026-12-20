@@ -26,7 +26,8 @@ pub enum EntryKind {
 }
 
 pub const SCREENS: &str = "waiting, usb, setup, ready, driver, busy, server, connected, players, chat, host, host-warning, \
-     join, joining, refused, code, friends-off, friends-name, friends, friends-free, add-friend, invite, ask";
+     join, joining, refused, code, friends-off, friends-name, friends, friends-free, add-friend, invite, ask, find-players, \
+     your-room";
 
 /// A demo screen.
 pub struct Demo {
@@ -270,6 +271,36 @@ pub fn status(screen: &str) -> Option<Demo> {
         "friends-free" => {
             games = vec![blazblue()];
             fs = friends(false);
+            friends_page = true;
+            Phase::Connected(session(true, 0))
+        }
+        "find-players" => {
+            games = vec![blazblue()];
+            fs = friends(false);
+            fs.pro = true;
+            let room = |name: &str, players, ping| crate::rooms::OpenRoom {
+                name: name.into(),
+                title: Some("BlazBlue: Continuum Shift II".into()),
+                players,
+                max: 16,
+                ping,
+                join: demo_code(),
+            };
+            fs.rooms = crate::rooms::Rooms {
+                game: Some("ULUS10579".into()),
+                looked: true,
+                found: vec![room("Ana", 2, 38), room("Jun", 1, 74), room("Theo", 3, 131)],
+                ..Default::default()
+            };
+            friends_page = true;
+            Phase::Connected(session(true, 0))
+        }
+        "your-room" => {
+            mode = Mode::Host { upnp: true };
+            net = hosting(vec![("Kai".into(), 74), ("Ana".into(), 41)], None);
+            games = vec![blazblue()];
+            fs = friends(false);
+            fs.rooms.list = true;
             friends_page = true;
             Phase::Connected(session(true, 0))
         }

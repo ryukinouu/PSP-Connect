@@ -95,6 +95,16 @@ pub fn server_config(id: &Identity) -> Result<quinn::ServerConfig> {
 }
 
 pub fn client_config(fingerprint: [u8; 16]) -> Result<quinn::ClientConfig> {
+    pinned_config(Some(fingerprint))
+}
+
+/// For a finder, which knows only a host's address: any certificate is taken (its signature is
+/// still checked), and the room's answer must then name the one the host showed.
+pub fn finder_config() -> Result<quinn::ClientConfig> {
+    pinned_config(None)
+}
+
+fn pinned_config(fingerprint: Option<[u8; 16]>) -> Result<quinn::ClientConfig> {
     let provider = provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -107,10 +117,10 @@ pub fn client_config(fingerprint: [u8; 16]) -> Result<quinn::ClientConfig> {
     Ok(cfg)
 }
 
-/// Accepts only the certificate whose fingerprint is in the join code.
+/// Accepts only the certificate whose fingerprint is in the join code (None: any, for a finder).
 #[derive(Debug)]
 struct Pinned {
-    fingerprint: [u8; 16],
+    fingerprint: Option<[u8; 16]>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -123,7 +133,7 @@ impl ServerCertVerifier for Pinned {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(end_entity.as_ref()) == self.fingerprint {
+        if self.fingerprint.is_none_or(|f| fingerprint(end_entity.as_ref()) == f) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General("this is not the host in the join code".into()))

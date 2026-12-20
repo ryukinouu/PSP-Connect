@@ -2,10 +2,12 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pspconnect_tunnel::ask::ask_all;
 use pspconnect_tunnel::code::JoinCode;
-use pspconnect_tunnel::host::{new_secret, Host, HostConfig, HostEvent};
+use pspconnect_tunnel::host::{new_secret, Host, HostConfig, HostEvent, RoomControls};
 use pspconnect_tunnel::join::{Join, JoinConfig, JoinState};
 use pspconnect_tunnel::tls::Identity;
 
@@ -37,6 +39,10 @@ fn echo_server() -> SocketAddr {
 }
 
 fn host(identity: &Identity, secret: [u8; 10]) -> Host {
+    host_with(identity, secret, Arc::new(RoomControls::default()))
+}
+
+fn host_with(identity: &Identity, secret: [u8; 10], controls: Arc<RoomControls>) -> Host {
     Host::start(HostConfig {
         listen: vec!["127.0.0.1:0".parse().unwrap()],
         identity: identity.clone(),
@@ -44,6 +50,7 @@ fn host(identity: &Identity, secret: [u8; 10]) -> Host {
         name: "Host PC".into(),
         targets: vec![(LOBBY, echo_server())],
         max_peers: 8,
+        controls,
     })
     .unwrap()
 }
@@ -156,4 +163,57 @@ fn identity_survives_a_file_round_trip() {
     let back = Identity::from_bytes(&id.to_bytes()).unwrap();
     assert_eq!(back.fingerprint(), id.fingerprint());
     assert!(Identity::from_bytes(&[1, 2, 3]).is_err());
+}
+
+#[test]
+fn a_finder_hears_about_a_listed_room_only() {
+    let identity = Identity::generate().unwrap();
+    let secret = new_secret().unwrap();
+    let controls = Arc::new(RoomControls::default());
+    let h = host_with(&identity, secret, controls.clone());
+    let addr: SocketAddr = ([127, 0, 0, 1], h.port()).into();
+    let wait = Duration::from_secs(5);
+    // Not listed: no answer, and the host still takes joiners.
+    assert!(ask_all(&[addr], wait).is_empty());
+    controls.set_listing(Some(b"{\"name\":\"Ana\"}".to_vec()));
+    let a = join(code(&h, identity.fingerprint(), secret), "Ben", LOBBY);
+    wait_for(&a, |s| matches!(s, JoinState::Connected { .. }));
+    let answers = ask_all(&[addr, "127.0.0.1:9".parse().unwrap()], wait);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let room = &answers[0];
+    assert_eq!((room.addr, room.fingerprint), (addr, identity.fingerprint()));
+    assert_eq!((room.room.players, room.room.max, room.room.listing.as_slice()), (2, 9, &b"{\"name\":\"Ana\"}"[..]));
+    // Locked: finders hear nothing, and joiners are turned away as from a full game.
+    controls.set_locked(true);
+    assert!(ask_all(&[addr], wait).is_empty());
+    let b = join(code(&h, identity.fingerprint(), secret), "Cai", LOBBY);
+    wait_for(&b, |s| matches!(s, JoinState::Retrying(why) if why.contains("full")));
+    b.stop();
+    controls.set_locked(false);
+    controls.set_listing(None);
+    assert!(ask_all(&[addr], wait).is_empty());
+    a.stop();
+    h.stop();
+}
+
+#[test]
+fn a_removed_player_is_out_and_stays_out() {
+    let identity = Identity::generate().unwrap();
+    let secret = new_secret().unwrap();
+    let controls = Arc::new(RoomControls::default());
+    let h = host_with(&identity, secret, controls.clone());
+    let a = join(code(&h, identity.fingerprint(), secret), "Ben", LOBBY);
+    wait_for(&a, |s| matches!(s, JoinState::Connected { .. }));
+    controls.remove("Ben");
+    let s = wait_for(&a, |s| matches!(s, JoinState::Refused(_)));
+    assert!(matches!(&s, JoinState::Refused(why) if why.contains("removed you")), "{s:?}");
+    a.stop();
+    // The same PC cannot come back, not even after the host starts again.
+    h.stop();
+    let h = host_with(&identity, secret, controls);
+    let again = join(code(&h, identity.fingerprint(), secret), "Ben", LOBBY);
+    let s = wait_for(&again, |s| matches!(s, JoinState::Refused(_)));
+    assert!(matches!(&s, JoinState::Refused(why) if why.contains("removed you")), "{s:?}");
+    again.stop();
+    h.stop();
 }

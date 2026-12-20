@@ -107,6 +107,10 @@ export function answer(value: unknown) {
 const yesNo = (title: string, text: string) =>
   ask(title, text, [{ label: 'Yes', value: true, primary: true }, { label: 'No', value: false }], false)
 
+/** For what needs a second thought, such as listing a room: No is the button to press. */
+const yesNoCareful = (title: string, text: string) =>
+  ask(title, text, [{ label: 'Yes', value: true }, { label: 'No', value: false, primary: true }], false)
+
 // ---- the snapshot ----------------------------------------------------------------------------------
 
 let refreshing = false
@@ -310,9 +314,26 @@ export function openMenu(x: number, y: number, from: 'left' | 'right' = 'left') 
 /** A button on a friend's row. */
 export async function friendButton(person: Person, button: FriendButton) {
   if (button.locked) return aboutPro()
-  if (button.act === 'Invite') return run(api.friendsDo({ what: 'Invite', code: person.code }))
-  if (button.act === 'Ask') return run(api.friendsDo({ what: 'Ask', code: person.code }))
-  if (await yesNo('Friends', cancelRequestText(person.name))) await run(api.friendsDo({ what: 'Remove', code: person.code }))
+  if (button.ask && !(await yesNoCareful('PSP-Connect', button.ask))) return
+  switch (button.act) {
+    case 'Invite':
+      return run(api.friendsDo({ what: 'Invite', code: person.code }))
+    case 'Ask':
+      return run(api.friendsDo({ what: 'Ask', code: person.code }))
+    case 'List':
+    case 'Unlist':
+    case 'Lock':
+    case 'Unlock':
+      return run(api.friendsDo({ what: button.act }))
+    case 'Remove':
+      return run(api.friendsDo({ what: 'RemovePlayer', name: person.code }))
+    case 'Join':
+      if ((ui.snap?.menu.hosting?.friends ?? 0) > 0 && !(await yesNo('PSP-Connect', JOIN_ANOTHER))) return
+      ui.page = false
+      return run(api.friendsDo({ what: 'Join', code: person.code }))
+    case 'Cancel':
+      if (await yesNo('Friends', cancelRequestText(person.name))) await run(api.friendsDo({ what: 'Remove', code: person.code }))
+  }
 }
 
 /** A friend's name: a small menu with their code and the way to remove them. */

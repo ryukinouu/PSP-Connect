@@ -285,6 +285,12 @@ impl Net {
         &self.mode
     }
 
+    /// The name other PCs are shown: the one chosen for friends while friends are on, else this
+    /// PC's.
+    fn shown_name(&self) -> String {
+        crate::rooms::controls().name().unwrap_or_else(|| self.name.clone())
+    }
+
     /// Switches mode, stopping what the new one does not use.
     pub fn set_mode(&mut self, mode: Mode) {
         if mode == self.mode {
@@ -400,9 +406,10 @@ impl Net {
                     ],
                     identity,
                     secret,
-                    name: self.name.clone(),
+                    name: self.shown_name(),
                     targets: vec![local(LOBBY_PORT), local(RELAY_PORT), local(STATUS_PORT)],
                     max_peers: MAX_JOINERS,
+                    controls: crate::rooms::controls(),
                 })?;
                 Ok((host, fingerprint, secret))
             });
@@ -522,7 +529,7 @@ impl Net {
             let local = |p: u16| (p, SocketAddr::from((Ipv4Addr::LOCALHOST, p)));
             match Join::start(JoinConfig {
                 code,
-                name: self.name.clone(),
+                name: self.shown_name(),
                 // The usual ports when free, so PPSSPP on this PC can join too.
                 forwards: vec![local(LOBBY_PORT), local(RELAY_PORT), (STATUS_PORT, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))],
             }) {

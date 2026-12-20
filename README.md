@@ -5,7 +5,8 @@ Each PSP connects to its owner's PC by USB; the PSP-Connect PC app does the netw
 [aemu](https://github.com/Kethen/aemu) (relay mode) for ARK-4. Part of Raven Suite.
 
 Status: Phase 4 built: one PC hosts, friends join over the internet with a join code (QUIC, router
-support with UPnP), or with one click from an invite (friends and invites since 0.4.0). Tested with a
+support with UPnP), with one click from an invite (friends and invites since 0.4.0, free since 1.3.0), or
+from the open rooms for the game (Find players, 1.3.0). Tested with a
 friend's PC: hosting, joining, friends and invites (2026-12-10).
 Runs next to PSP-Projector (0.3.0 or newer): both share the PSP's USB port.
 Plug the USB cable in before starting a game. The PSP plugin stays out of a game started without
@@ -52,9 +53,8 @@ with one click on the banner it shows. A friend who hosts can be asked for an in
 An invite, an ask or a new friend also flashes the window's taskbar button. Friends add each other:
 each adds the other's friend code, and they are friends once both have.
 
-Adding a friend first and inviting friends come with **Raven Suite Pro**, in PSP-Connect's Pro
-version, which Raven Suite installs once Pro is on. Everything else is free and in this program:
-adding back someone who added you, seeing friends online, joining an invite and asking for one.
+Friends are free: adding a friend, seeing friends online, inviting them, asking for an invite and
+joining one. (From 0.4.0 to 1.2.0, adding a friend first and inviting were part of Raven Suite Pro.)
 
 There is no server. Friends find each other through BitTorrent's Mainline DHT, the public network of
 millions of computers that keeps small signed records (BEP 44, at most 1000 bytes, forgotten after
@@ -89,8 +89,52 @@ unless asked for) go through the real DHT: `cargo test -p pspconnect --lib -- --
 ![An invite, as the friend sees it](docs/invite.png)
 
 `PSP-Connect.exe --demo SCREEN --shot FILE.png` draws any demo screen into a picture without a PSP or
-a screen (`friends`, `friends-free`, `friends-off`, `invite`, `ask`, `add-friend` and the others).
-On Linux and macOS `--demo SCREEN` shows the same screens in the window (there is no `--shot`).
+a screen (`friends`, `friends-free`, `friends-off`, `invite`, `ask`, `add-friend`, `your-room`,
+`find-players` and the others). On Linux and macOS `--demo SCREEN` shows the same screens in the
+window (there is no `--shot`).
+
+## Find players
+
+While a PC hosts and its PSP plays a game, the Friends page shows **Your room**. **List this room** lets
+anyone who plays the same game with PSP-Connect find the room and join it without an invite. PSP-Connect
+asks first, every time, and says what listing shows:
+
+- The PC's internet address goes into BitTorrent's DHT, where anyone can look it up. An address shows
+  roughly where the PC is and its internet provider, and could be used to try to flood the connection.
+  It can stay in the DHT for up to half an hour after listing stops, though the room no longer answers.
+- People the host does not know can join. They see the name chosen for friends and the internet
+  address, and can write in the room's chat.
+
+Listing stops when hosting stops, so it is asked for each time. **Lock** takes no new players (and the
+room is no longer found), and **Remove** takes a player out: their address cannot join again until
+PSP-Connect closes. Listing, locking and removing are free, and need friends switched on.
+
+**Find players** comes with **Raven Suite Pro**, in PSP-Connect's Pro version, which Raven Suite installs
+once Pro is on. While the PC does not host, the page lists the open rooms for the game the PSP plays,
+nearest first, each with **Join** (asked first too: the host and the players see your name and internet
+address).
+
+There is no server for this either. A listed room is announced in the DHT the way a torrent client says
+it has a file (BEP 5's `announce_peer`), under a key made from the game's product code (the first 20
+bytes of the SHA-256 of `raven-suite/connect/rooms/1/` and the code), and again every 15 minutes while it
+is listed. A finder asks the DHT for the addresses under that key (`get_peers`, at most 40) once a
+minute, then asks each address about its room on the QUIC port a join uses (`PSPI` and the version, in
+place of a join's hello). The host answers only while the room is listed, not locked and not full: how
+many play, and its listing (the host's name, the game and the join code). The finder takes whatever
+certificate the host shows and keeps the room only if its join code names that certificate and the
+same game, so an address someone else announced, or an answer that is not the host's own, is left out.
+Only rooms that answer are shown: a room that closed is gone at once. While friends are on, the name
+chosen for friends is also the one a host or a joiner shows the other PCs.
+
+`pc/app/src/rooms.rs` and `pc/tunnel/src/ask.rs` are the shared parts, and the friends thread
+(`pc/app/src/friends.rs`) lists the room; finding rooms is in the Pro version's own files. Through the
+real DHT on this PC, an announce took 5 seconds and another DHT client found it 2.8 seconds later
+(`cargo test -p pspconnect --lib -- --ignored real_dht_rooms --nocapture`). Find players has run
+between programs on one PC, not yet between two homes.
+
+![Your room, listed, while hosting](docs/your-room.png)
+
+![Find players: the open rooms for the PSP's game](docs/find-players.png)
 
 ## The in-game menu
 
@@ -288,7 +332,7 @@ leaves its two files with the run.
 Copyright (C) 2026 Mahir Hassan. PSP-Connect is free software: you can share and change it under the GNU General Public License, version 3 or
 (at your option) any later version. See [LICENSE](LICENSE). It is built on aemu (GPL-3.0).
 
-PSP-Connect's Pro version is this program with adding a friend first and inviting friends added.
+PSP-Connect's Pro version is this program with Find players added.
 Its code is not part of this repository and not under this licence. Changes sent to this
 repository may also be used in the Pro version.
 

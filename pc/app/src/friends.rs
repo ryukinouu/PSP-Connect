@@ -14,11 +14,13 @@
 //!   with a key only the two share (X25519 of their two keys). It also says "I added you".
 //!
 //! Friends add each other: once each has found the other's record for them, they are friends.
-//! Removing a friend makes a new circle key, which the others get in their records. Adding first
-//! and inviting are Raven Suite Pro's, and in the Pro version only; adding back someone who
-//! added this PC is free, and so is everything else.
+//! Removing a friend makes a new circle key, which the others get in their records.
+//!
+//! The same thread lists this PC's room for players of the same game (rooms.rs), and in the Pro
+//! version finds the rooms others list.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -32,7 +34,10 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{hkdf, hmac};
+use pspconnect_tunnel::host::RoomControls;
 use serde::{Deserialize, Serialize};
+
+use crate::rooms::{Here, Listing, OpenRoom, Rooms};
 
 const KEY_FILE: &str = "friends-key.txt";
 const SETTINGS_FILE: &str = "friends.json";
@@ -48,12 +53,8 @@ const RECORD_MAX: usize = 1000;
 const INVITES_MAX: usize = 4;
 /// DHT lookups under way at once.
 const READS_MAX: usize = 8;
-
-pub const PRO_TO_ADD: &str = "PSP-Connect found no sign that they added you. Adding a friend first is part of Raven \
-Suite Pro, for those supporting the project: send them your friend code instead, and once they add you, add them back \
-here for free. If they did add you, try again while their PSP-Connect is open.";
-pub const PRO_TO_INVITE: &str = "Inviting friends is part of Raven Suite Pro, for those supporting the project. \
-Your friend can join with the join code instead: copy it from the menu at the top right.";
+/// Addresses announced for a game that a finder asks at most.
+pub const ROOMS_MAX: usize = 40;
 const UNREACHABLE: &str = "PSP-Connect cannot reach the friends network (BitTorrent's DHT) from this PC. \
 Check the internet connection. Friends show as they were.";
 
@@ -79,6 +80,11 @@ pub struct Timing {
     pub soon: Duration,
     /// The thread looks at what is due this often.
     pub tick: Duration,
+    /// This PC's listed room is announced again (the DHT forgets an announcement after about
+    /// half an hour).
+    pub announce: Duration,
+    /// The open rooms for the PSP's game are looked for again.
+    pub find: Duration,
 }
 
 impl Default for Timing {
@@ -93,6 +99,8 @@ impl Default for Timing {
             invite_for: Duration::from_secs(600),
             soon: Duration::from_secs(1),
             tick: Duration::from_millis(500),
+            announce: Duration::from_secs(15 * 60),
+            find: Duration::from_secs(60),
         }
     }
 }
@@ -395,6 +403,10 @@ pub trait Store: Send + Sync {
     fn get(&self, key: &[u8; 32], salt: Option<&[u8]>) -> Option<Vec<u8>>;
     /// Keeps a record signed by `id`; `seq` must grow from one record to the next.
     fn put(&self, id: &Identity, salt: Option<&[u8]>, value: &[u8], seq: i64) -> std::result::Result<(), String>;
+    /// Says that a room for `topic` is at this PC's address, on `port`.
+    fn announce(&self, topic: &[u8; 20], port: u16) -> std::result::Result<(), String>;
+    /// The addresses announced for `topic`, at most [`ROOMS_MAX`]. May take a few seconds.
+    fn lookup(&self, topic: &[u8; 20]) -> Vec<SocketAddr>;
 }
 
 /// BitTorrent's Mainline DHT, as a client (it asks, and answers no one).
@@ -424,12 +436,35 @@ impl Store for Dht {
         let item = mainline::MutableItem::new(id.signing.clone(), value, seq, salt);
         self.0.put_mutable(item, None).map(|_| ()).map_err(|e| e.to_string())
     }
+
+    fn announce(&self, topic: &[u8; 20], port: u16) -> std::result::Result<(), String> {
+        let id = mainline::Id::from_bytes(topic).map_err(|e| e.to_string())?;
+        self.0.announce_peer(id, Some(port)).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn lookup(&self, topic: &[u8; 20]) -> Vec<SocketAddr> {
+        let Ok(id) = mainline::Id::from_bytes(topic) else { return Vec::new() };
+        let mut found = Vec::new();
+        for batch in self.0.get_peers(id) {
+            for addr in batch.into_iter().map(SocketAddr::V4) {
+                if !found.contains(&addr) && found.len() < ROOMS_MAX {
+                    found.push(addr);
+                }
+            }
+            if found.len() >= ROOMS_MAX {
+                break;
+            }
+        }
+        found
+    }
 }
 
 /// Records in memory, for tests.
 #[derive(Default)]
 pub struct Memory {
     items: Mutex<HashMap<(Vec<u8>, Vec<u8>), (i64, Vec<u8>)>>,
+    /// Rooms announced, all at 127.0.0.1.
+    rooms: Mutex<HashMap<[u8; 20], Vec<SocketAddr>>>,
 }
 
 impl Store for Memory {
@@ -449,6 +484,20 @@ impl Store for Memory {
         }
         items.insert(k, (seq, value.to_vec()));
         Ok(())
+    }
+
+    fn announce(&self, topic: &[u8; 20], port: u16) -> std::result::Result<(), String> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut rooms = self.rooms.lock().unwrap();
+        let list = rooms.entry(*topic).or_default();
+        if !list.contains(&addr) {
+            list.push(addr);
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, topic: &[u8; 20]) -> Vec<SocketAddr> {
+        self.rooms.lock().unwrap().get(topic).cloned().unwrap_or_default()
     }
 }
 
@@ -513,7 +562,7 @@ impl Settings {
 pub struct Me {
     pub code: String,
     pub name: String,
-    /// Raven Suite Pro unlocks adding friends first and inviting them.
+    /// Raven Suite Pro unlocks finding rooms.
     pub pro: bool,
 }
 
@@ -579,7 +628,7 @@ pub struct Status {
     pub name: String,
     /// This PC's friend code, once it has a key.
     pub code: Option<String>,
-    /// This PC's Raven Suite Pro unlocks adding friends first and inviting them.
+    /// This PC's Raven Suite Pro unlocks finding rooms.
     pub pro: bool,
     pub synced: Option<Synced>,
     /// Why the friends network cannot be reached (friends then show as they were).
@@ -592,6 +641,8 @@ pub struct Status {
     pub toasts: Vec<String>,
     /// Invites, asks and new friends that came since the last poll: the window flashes.
     pub news: u32,
+    /// This PC's room, and the open rooms for the PSP's game.
+    pub rooms: Rooms,
 }
 
 /// What the window asks of friends.
@@ -604,11 +655,11 @@ pub enum Do {
     /// Remove this PC's friend code: the key and friends go, and friends see it offline.
     Forget,
     Rename(String),
-    /// Add someone by their friend code: Pro, unless they added this PC first.
+    /// Add someone by their friend code.
     Add(String),
     /// A friend, or someone added who has not added this PC yet.
     Remove(String),
-    /// Invite a friend into the game this PC hosts (Pro).
+    /// Invite a friend into the game this PC hosts.
     Invite { code: String, join: String },
     /// Ask a friend who hosts to invite this PC.
     Ask(String),
@@ -616,27 +667,39 @@ pub enum Do {
     DismissAsk(String),
     /// What the PSP plays and whether this PC hosts, as it is now.
     Presence { game: Option<String>, hosting: bool },
+    /// The PSP's game and this PC's room, as they are now (for listing and finding rooms).
+    Here(Here),
+    /// List this PC's room while it hosts, or not. Hosting ends it: a room is listed only when
+    /// asked for, each time.
+    ListRoom(bool),
+    /// Take no new players into this PC's room, or take them again.
+    LockRoom(bool),
+    /// Remove a player from this PC's room, by the name the room shows.
+    RemovePlayer(String),
     Quit,
 }
 
 pub type MakeStore = Box<dyn Fn() -> std::result::Result<Arc<dyn Store>, String> + Send>;
 
-/// How friends start: where this PC's files are, where records are kept, how Pro is checked.
+/// How friends start: where this PC's files are, where records are kept, how Pro is checked,
+/// and the controls of this PC's room.
 pub struct Options {
     pub dir: PathBuf,
     pub store: MakeStore,
     pub pro: Box<dyn Fn() -> bool + Send>,
     pub timing: Timing,
+    pub controls: Arc<RoomControls>,
 }
 
 impl Options {
-    /// The app's: BitTorrent's DHT, and Raven Suite Pro as this version has it.
+    /// The app's: BitTorrent's DHT, Raven Suite Pro as this version has it, and the app's room.
     pub fn app(dir: PathBuf) -> Options {
         Options {
             dir,
             store: Box::new(Dht::start),
-            pro: Box::new(crate::edition::friends),
+            pro: Box::new(crate::edition::find_players),
             timing: Timing::default(),
+            controls: crate::rooms::controls(),
         }
     }
 }
@@ -652,13 +715,18 @@ enum Job {
     PublishCircle([u8; 32]),
     ReadPresence([u8; 32]),
     ReadCircle([u8; 32]),
-    /// Whether someone added without Pro added this PC first.
-    CheckAdd([u8; 32]),
+    /// This PC's listed room, announced.
+    Announce,
+    /// The open rooms for a game (its product code).
+    #[cfg_attr(not(feature = "pro"), allow(dead_code))]
+    Find(String),
 }
 
 enum Outcome {
     Got(Option<Vec<u8>>),
     Put(std::result::Result<(), String>),
+    #[cfg_attr(not(feature = "pro"), allow(dead_code))]
+    Rooms(Vec<OpenRoom>),
 }
 
 pub struct Friends {
@@ -697,6 +765,13 @@ impl Friends {
             make_store: options.store,
             pro: options.pro,
             timing: options.timing,
+            controls: options.controls,
+            list_room: false,
+            here: Here::default(),
+            announce_at: None,
+            announcing: false,
+            find_at: Instant::now(),
+            finding: false,
             reads: 0,
             dismissed: HashSet::new(),
             first_seen: HashMap::new(),
@@ -832,6 +907,17 @@ struct Worker {
     make_store: MakeStore,
     pro: Box<dyn Fn() -> bool + Send>,
     timing: Timing,
+    controls: Arc<RoomControls>,
+    /// This PC's room is listed while it hosts (asked for each time).
+    list_room: bool,
+    /// The PSP's game and this PC's room, as the window says.
+    here: Here,
+    /// When this PC's listed room is announced next, and whether an announce is under way.
+    announce_at: Option<Instant>,
+    announcing: bool,
+    /// When the open rooms for the PSP's game are looked for next, and whether that is under way.
+    find_at: Instant,
+    finding: bool,
     /// Lookups under way.
     reads: usize,
     dismissed: HashSet<String>,
@@ -860,6 +946,7 @@ impl Worker {
         if self.on() {
             self.go_online();
         }
+        self.update_listing();
         self.refresh();
         loop {
             match self.events.recv_timeout(self.timing.tick) {
@@ -870,6 +957,8 @@ impl Worker {
             }
             self.tick();
         }
+        self.controls.set_listing(None);
+        self.controls.set_name(None);
         if self.on() {
             self.save_peers();
             // Offline at once for friends, if the DHT takes it within the two seconds `stop` waits.
@@ -1015,12 +1104,47 @@ impl Worker {
         });
     }
 
-    /// Starts what is due: publishing, and reading friends.
+    /// What finders are told about this PC's room, while it is listed.
+    fn listing(&self) -> Option<Listing> {
+        if !self.on() || !self.list_room {
+            return None;
+        }
+        let (game, join) = (self.here.product.clone()?, self.here.join.clone()?);
+        Some(Listing { v: 1, name: self.settings.name.clone(), game, title: self.here.title.clone(), join })
+    }
+
+    /// Lists this PC's room (announced at once), or stops listing it, as things are now; and the
+    /// name other PCs see.
+    fn update_listing(&mut self) {
+        self.controls.set_name(self.on().then(|| self.settings.name.clone()));
+        let listing = self.listing();
+        self.controls.set_listing(listing.as_ref().map(Listing::to_bytes));
+        self.announce_at = listing.map(|_| Instant::now());
+    }
+
+    /// Announces this PC's listed room when it is time.
+    fn announce(&mut self, now: Instant) {
+        if self.announcing || !self.announce_at.is_some_and(|t| t <= now) {
+            return;
+        }
+        let (Some(store), Some(product), Some(port)) = (self.store.clone(), self.here.product.clone(), self.here.port()) else { return };
+        self.announcing = true;
+        self.announce_at = Some(now + self.timing.announce);
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let r = store.announce(&crate::rooms::topic(&product), port);
+            let _ = tx.send(Event::Done(Job::Announce, Outcome::Put(r)));
+        });
+    }
+
+    /// Starts what is due: publishing, reading friends, and rooms.
     fn tick(&mut self) {
         if !self.on() || self.store.is_none() {
             return;
         }
         let now = Instant::now();
+        self.announce(now);
+        self.find_rooms(now);
         if !self.publishing && self.publish_at.is_some_and(|t| t <= now) {
             if let Some(record) = self.presence_record(false) {
                 self.publishing = true;
@@ -1085,9 +1209,20 @@ impl Worker {
                 self.reads -= 1;
                 self.presence_read(key, v);
             }
-            (Job::CheckAdd(key), Outcome::Got(v)) => {
-                self.reads -= 1;
-                self.add_checked(key, v);
+            (Job::Announce, Outcome::Put(r)) => {
+                self.announcing = false;
+                if r.is_err() && self.listing().is_some() {
+                    self.announce_at = Some(Instant::now() + self.timing.read_online);
+                }
+            }
+            (Job::Find(game), Outcome::Rooms(found)) => {
+                self.finding = false;
+                if self.here.product.as_ref() == Some(&game) {
+                    self.update(|s| {
+                        s.rooms.found = found;
+                        s.rooms.looked = true;
+                    });
+                }
             }
             _ => {}
         }
@@ -1181,26 +1316,6 @@ impl Worker {
         }
     }
 
-    fn add_checked(&mut self, key: [u8; 32], v: Option<Vec<u8>>) {
-        let Some(id) = self.id.clone() else { return };
-        let Some(mut p) = Peer::new(&id, key, &Saved::default()) else { return self.problem(Some(not_a_code())) };
-        match v.and_then(|v| read_circle(&p.pair, &v)) {
-            Some((circle, epoch, name)) => {
-                p.circle = Some((circle, epoch));
-                p.name = name;
-                let shown = p.shown_name();
-                self.peers.push(p);
-                self.save_peers();
-                self.update(|s| {
-                    s.busy = false;
-                    s.problem = None;
-                    s.toasts.push(format!("You and {shown} are friends now"));
-                });
-            }
-            None => self.problem(Some(PRO_TO_ADD.into())),
-        }
-    }
-
     fn handle(&mut self, d: Do) {
         match d {
             Do::Presence { game, hosting } => {
@@ -1213,6 +1328,34 @@ impl Worker {
                         self.soon();
                     }
                 }
+            }
+            Do::Here(here) => {
+                if self.here != here {
+                    if self.here.product != here.product {
+                        self.find_at = Instant::now();
+                        self.update(|s| {
+                            s.rooms.found.clear();
+                            s.rooms.looked = false;
+                        });
+                    }
+                    if here.join.is_none() {
+                        self.list_room = false;
+                    }
+                    self.here = here;
+                    self.update_listing();
+                }
+            }
+            Do::ListRoom(on) => {
+                self.list_room = on && self.here.join.is_some();
+                self.update_listing();
+            }
+            Do::LockRoom(on) => {
+                self.controls.set_locked(on);
+                self.toast(if on { "Your room takes no new players" } else { "Your room takes new players again" });
+            }
+            Do::RemovePlayer(name) => {
+                self.controls.remove(&name);
+                self.toast(format!("Removed {name} from your room"));
             }
             Do::TurnOn { name } => {
                 let name = clean_name(&name);
@@ -1229,6 +1372,7 @@ impl Worker {
                 self.settings.on = true;
                 self.settings.name = name.clone();
                 let _ = self.settings.save(&self.dir);
+                self.update_listing();
                 let code = self.id.as_ref().map(Identity::code);
                 self.update(|s| {
                     s.on = true;
@@ -1246,6 +1390,7 @@ impl Worker {
                 self.settings.name = name.clone();
                 let _ = self.settings.save(&self.dir);
                 self.update(|s| s.name = name);
+                self.update_listing();
                 // The name is in the presence and in every friend's record.
                 let now = Instant::now();
                 self.peers.iter_mut().for_each(|p| p.next_publish = now);
@@ -1272,6 +1417,7 @@ impl Worker {
                 self.publish_at = None;
                 self.invites.clear();
                 self.asks.clear();
+                self.update_listing();
                 self.update(|s| {
                     s.on = false;
                     s.offline = None;
@@ -1292,18 +1438,11 @@ impl Worker {
                 if self.peers.iter().any(|p| p.key == key) {
                     return self.problem(Some("You added them already.".into()));
                 }
-                if !self.add_first(&id, key) {
-                    // Free if they added this PC first: their record for it says so.
-                    let Some(pair) = id.pair_key(&key) else { return self.problem(Some(not_a_code())) };
-                    self.update(|s| {
-                        s.busy = true;
-                        s.problem = None;
-                    });
-                    if self.store.is_none() {
-                        self.go_online();
-                    }
-                    self.read(Job::CheckAdd(key), key, circle_salt(&pair));
-                }
+                let Some(p) = Peer::new(&id, key, &Saved::default()) else { return self.problem(Some(not_a_code())) };
+                self.peers.push(p);
+                self.save_peers();
+                self.update(|s| s.problem = None);
+                self.toast("Added. Send them your friend code too: you are friends once they add you");
             }
             Do::Remove(code) => {
                 let Some(key) = parse_code(&code) else { return };
@@ -1348,11 +1487,15 @@ impl Worker {
     /// The window's view of friends, with news for invites and asks not told about yet.
     fn refresh(&mut self) {
         let pro = (self.pro)();
+        let (list, locked, game) = (self.list_room, self.controls.locked(), self.here.product.clone());
+        self.update(|s| {
+            s.pro = pro;
+            s.rooms.list = list;
+            s.rooms.locked = locked;
+            s.rooms.game = game;
+        });
         let Some(id) = self.id.clone().filter(|_| self.settings.on) else {
-            return self.update(|s| {
-                s.pro = pro;
-                s.synced = None;
-            });
+            return self.update(|s| s.synced = None);
         };
         let mut friends = Vec::new();
         let mut sent = Vec::new();
@@ -1441,20 +1584,32 @@ fn not_a_code() -> String {
     "That is not a friend code. Copy your friend's code from the Friends page of their PSP-Connect: it starts with PSPF.".into()
 }
 
-/// Adding a friend first and inviting friends are the Pro version's.
-#[cfg(not(feature = "pro"))]
 impl Worker {
-    fn add_first(&mut self, _id: &Identity, _key: [u8; 32]) -> bool {
-        false
-    }
-
-    fn invite(&mut self, _code: &str, _join: &str) {
-        self.problem(Some(PRO_TO_INVITE.into()));
+    /// Invites the friend with `code` into the game this PC hosts: the join code goes to them
+    /// alone, in this PC's presence.
+    fn invite(&mut self, code: &str, join: &str) {
+        let Some(key) = parse_code(code) else { return };
+        let Some(p) = self.peers.iter().find(|p| p.key == key && p.circle.is_some()) else { return };
+        let sent = Sent { mark: mark(&p.pair, "invite"), at: now_unix(), join: Some(b64(&seal(&p.pair, b"invite", join.as_bytes()))) };
+        let name = p.shown_name();
+        let ask = ask_id(&p.code);
+        self.invites.retain(|(s, _)| s.mark != sent.mark);
+        self.invites.push((sent, Instant::now()));
+        self.dismissed.extend(self.first_seen.keys().filter(|k| k.starts_with(&ask)).cloned().collect::<Vec<_>>());
+        self.publish_at = Some(Instant::now());
+        self.update(|s| s.problem = None);
+        self.toast(format!("Invited {name}"));
     }
 }
 
+/// Finding rooms is the Pro version's.
+#[cfg(not(feature = "pro"))]
+impl Worker {
+    fn find_rooms(&mut self, _now: Instant) {}
+}
+
 #[cfg(feature = "pro")]
-#[path = "../../../pro/app/friends_pro.rs"]
+#[path = "../../../pro/app/rooms_pro.rs"]
 mod pro_side;
 
 #[cfg(test)]
@@ -1482,6 +1637,8 @@ mod tests {
             invite_for: Duration::from_secs(5),
             soon: Duration::from_millis(20),
             tick: Duration::from_millis(20),
+            announce: Duration::from_millis(300),
+            find: Duration::from_millis(200),
         }
     }
 
@@ -1574,6 +1731,13 @@ mod tests {
             make_store: Box::new(|| Err("none".into())),
             pro: Box::new(|| false),
             timing: fast(),
+            controls: Arc::new(RoomControls::default()),
+            list_room: false,
+            here: Here::default(),
+            announce_at: None,
+            announcing: false,
+            find_at: Instant::now(),
+            finding: false,
             reads: 0,
             dismissed: HashSet::new(),
             first_seen: HashMap::new(),
@@ -1587,9 +1751,14 @@ mod tests {
 
     /// One PC of a test: its friends thread on `store`, with Pro or without.
     pub(super) fn pc(test: &str, name: &str, store: Arc<dyn Store>, pro: bool, timing: Timing) -> Friends {
+        pc_with(test, name, store, pro, timing, Arc::new(RoomControls::default()))
+    }
+
+    /// The same, with the controls of its room.
+    pub(super) fn pc_with(test: &str, name: &str, store: Arc<dyn Store>, pro: bool, timing: Timing, controls: Arc<RoomControls>) -> Friends {
         let dir = scratch(&format!("{test}-{name}"));
         let f = Friends::start(
-            Options { dir, store: Box::new(move || Ok(store.clone())), pro: Box::new(move || pro), timing },
+            Options { dir, store: Box::new(move || Ok(store.clone())), pro: Box::new(move || pro), timing, controls },
             Box::new(|| {}),
         );
         f.send(Do::TurnOn { name: name.into() });
@@ -1619,7 +1788,7 @@ mod tests {
         s.synced.as_ref()?.friend(code).cloned()
     }
 
-    /// Without Raven Suite Pro a friend is added back, not first, and nobody is invited.
+    /// Without Raven Suite Pro, a friend who added this PC is added back.
     #[test]
     fn a_friend_who_added_this_pc_is_added_back() {
         let store: Arc<dyn Store> = Arc::new(Memory::default());
@@ -1627,12 +1796,7 @@ mod tests {
         let b = parse_code(&code(&ben)).unwrap();
         let ana = Identity::from_seed(&[9; 32]);
         let a = ana.code();
-        ben.send(Do::Add(a.clone()));
-        wait(&ben, 10, "Ben cannot add Ana first", |s| s.problem.as_deref() == Some(PRO_TO_ADD));
-        ben.send(Do::Invite { code: a.clone(), join: "PSPC-B".into() });
-        wait(&ben, 10, "inviting is Pro", |s| s.problem.as_deref() == Some(PRO_TO_INVITE));
-
-        // Ana's record for Ben is out there (she added him): now he adds her back.
+        // Ana's record for Ben is out there (she added him): he adds her back.
         let pair = ana.pair_key(&b).unwrap();
         store.put(&ana, Some(&circle_salt(&pair)), &circle_record(&pair, &[7; 32], 1, "Ana"), 1).unwrap();
         ben.send(Do::Add(a.clone()));
@@ -1660,5 +1824,182 @@ mod tests {
             println!("round {round}: published in {put:.1?}, read back in {:.1?}", t.elapsed());
             assert_eq!(got, Some(record));
         }
+    }
+}
+
+/// Two or three PCs becoming friends and inviting each other.
+#[cfg(test)]
+mod two_pcs {
+    use super::tests::{code, dir_of, fast, friend, pc, wait};
+    use super::*;
+
+    /// Ana and Ben become friends: Ana adds first, Ben adds back. Neither needs Pro.
+    fn ana_and_ben(test: &str, stores: [Arc<dyn Store>; 2], secs: u64, timing: Timing) -> (Friends, Friends, String, String) {
+        let [store, ben_store] = stores;
+        let (ana, ben) = (pc(test, "Ana", store.clone(), true, timing.clone()), pc(test, "Ben", ben_store, false, timing));
+        let (a, b) = (code(&ana), code(&ben));
+        ana.send(Do::Add(b.clone()));
+        let (s, toasts) = wait(&ana, secs, "Ana waits for Ben", |s| s.synced.as_ref().is_some_and(|y| y.sent.iter().any(|p| p.code == b)));
+        assert!(friend(&s, &b).is_none());
+        assert!(toasts.iter().any(|t| t.starts_with("Added")), "{toasts:?}");
+        // Once Ana's record for Ben is out there, Ben adds her back.
+        let ben_id = Identity::load(&dir_of(&format!("{test}-Ben"))).unwrap();
+        let ana_key = parse_code(&a).unwrap();
+        let salt = circle_salt(&ben_id.pair_key(&ana_key).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while store.get(&ana_key, Some(&salt)).is_none() {
+            assert!(Instant::now() < deadline, "Ana's record for Ben");
+            thread::sleep(Duration::from_millis(50));
+        }
+        ben.send(Do::Add(a.clone()));
+        wait(&ben, secs, "Ben adds Ana back", |s| friend(s, &a).is_some());
+        let (_, toasts) = wait(&ana, secs, "Ana sees Ben as a friend, online", |s| friend(s, &b).is_some_and(|f| f.online && f.name == "Ben"));
+        assert!(toasts.iter().any(|t| t == "You and Ben are friends now"), "{toasts:?}");
+        wait(&ben, secs, "Ben sees Ana online", |s| friend(s, &a).is_some_and(|f| f.online && f.name == "Ana"));
+        (ana, ben, a, b)
+    }
+
+    #[test]
+    fn friends_add_each_other_see_each_other_and_invite() {
+        let store: Arc<dyn Store> = Arc::new(Memory::default());
+        let (ana, ben, a, b) = ana_and_ben("invite", [store.clone(), store.clone()], 10, fast());
+
+        // What Ana's PSP plays and that she hosts reach Ben.
+        ana.send(Do::Presence { game: Some("BlazBlue".into()), hosting: true });
+        wait(&ben, 10, "Ben sees Ana host", |s| friend(s, &a).is_some_and(|f| f.hosting && f.game.as_deref() == Some("BlazBlue")));
+
+        // Ben asks, Ana invites; the invite carries the join code to Ben alone.
+        ben.send(Do::Ask(a.clone()));
+        let (s, toasts) = wait(&ana, 10, "Ana hears Ben ask", |s| s.synced.as_ref().is_some_and(|y| y.asks.len() == 1));
+        assert!(toasts.contains(&"Ben asks to join your game".to_string()), "{toasts:?}");
+        assert_eq!(s.synced.unwrap().asks[0].from, b);
+        ana.send(Do::Invite { code: b.clone(), join: "PSPC-JOIN".into() });
+        let (s, toasts) = wait(&ben, 10, "Ben gets the invite", |s| s.synced.as_ref().is_some_and(|y| y.invites.len() == 1));
+        let invite = s.synced.unwrap().invites[0].clone();
+        assert_eq!((invite.join.as_str(), invite.name.as_str(), invite.game.as_deref()), ("PSPC-JOIN", "Ana", Some("BlazBlue")));
+        assert!(toasts.contains(&"Ana invites you to play BlazBlue".to_string()), "{toasts:?}");
+        wait(&ana, 10, "the invite answered the ask", |s| s.synced.as_ref().is_some_and(|y| y.asks.is_empty()));
+        ben.send(Do::DismissInvite(invite.id.clone()));
+        wait(&ben, 10, "dismissed", |s| s.synced.as_ref().is_some_and(|y| y.invites.is_empty()));
+
+        // Ben switches off: Ana sees him offline at once.
+        ben.send(Do::TurnOff);
+        wait(&ana, 10, "Ben offline", |s| friend(s, &b).is_some_and(|f| !f.online && f.seen.is_some()));
+        ana.stop();
+        ben.stop();
+    }
+
+    #[test]
+    fn a_friend_removed_can_no_longer_read() {
+        let store: Arc<dyn Store> = Arc::new(Memory::default());
+        let (ana, ben, a, b) = ana_and_ben("remove", [store.clone(), store.clone()], 10, fast());
+        let cai = pc("remove", "Cai", store.clone(), true, fast());
+        let c = code(&cai);
+        cai.send(Do::Add(a.clone()));
+        ana.send(Do::Add(c.clone()));
+        wait(&ana, 10, "Ana and Cai", |s| friend(s, &c).is_some_and(|f| f.online));
+        wait(&cai, 10, "Cai sees Ana", |s| friend(s, &a).is_some_and(|f| f.online));
+
+        ana.send(Do::Remove(b.clone()));
+        wait(&ana, 10, "Ben gone from Ana's list", |s| s.synced.as_ref().is_some_and(|y| y.friend(&b).is_none() && y.sent.is_empty()));
+        // Ben no longer has Ana's circle key: she becomes someone he waits for.
+        wait(&ben, 20, "Ben waits for Ana again", |s| s.synced.as_ref().is_some_and(|y| y.sent.iter().any(|p| p.code == a)));
+        // Cai got the new key and still sees Ana, hosting now.
+        ana.send(Do::Presence { game: Some("MHFU".into()), hosting: true });
+        wait(&cai, 10, "Cai still sees Ana", |s| friend(s, &a).is_some_and(|f| f.online && f.game.as_deref() == Some("MHFU")));
+        for f in [ana, ben, cai] {
+            f.stop();
+        }
+    }
+
+    #[test]
+    fn friends_kept_across_a_restart_and_forgotten() {
+        let store: Arc<dyn Store> = Arc::new(Memory::default());
+        let (ana, ben, a, b) = ana_and_ben("restart", [store.clone(), store.clone()], 10, fast());
+        ana.stop();
+        let dir = dir_of("restart-Ana");
+        let s2 = store.clone();
+        let again = Friends::start(
+            Options {
+                dir: dir.clone(),
+                store: Box::new(move || Ok(s2.clone())),
+                pro: Box::new(|| false),
+                timing: fast(),
+                controls: Arc::new(RoomControls::default()),
+            },
+            Box::new(|| {}),
+        );
+        assert_eq!(code(&again), a, "the same key");
+        let (_, toasts) = wait(&again, 10, "Ben again", |s| friend(s, &b).is_some_and(|f| f.online));
+        assert!(!toasts.iter().any(|t| t.contains("are friends now")), "not news: {toasts:?}");
+        again.send(Do::Forget);
+        wait(&again, 10, "forgotten", |s| s.code.is_none() && !s.on);
+        assert!(!dir.join(KEY_FILE).exists());
+        wait(&ben, 10, "Ana offline for Ben", |s| friend(s, &a).is_some_and(|f| !f.online));
+        again.stop();
+        ben.stop();
+    }
+
+    /// Two PCs through a DHT of ten nodes on this PC (mainline's test network).
+    #[test]
+    fn through_a_test_dht() {
+        let net = mainline::Testnet::new(10).unwrap();
+        let stores = [Dht::with_bootstrap(&net.bootstrap).unwrap(), Dht::with_bootstrap(&net.bootstrap).unwrap()];
+        let (ana, ben, a, _) = ana_and_ben("dht", stores, 60, fast());
+        ana.send(Do::Presence { game: Some("BlazBlue".into()), hosting: true });
+        wait(&ben, 60, "Ben sees Ana host", |s| friend(s, &a).is_some_and(|f| f.hosting));
+        ana.stop();
+        ben.stop();
+    }
+
+    /// Through BitTorrent's real DHT: a room announced from one DHT client is found by another.
+    /// `cargo test -p pspconnect --lib -- --ignored real_dht_rooms --nocapture`
+    #[test]
+    #[ignore]
+    fn real_dht_rooms() {
+        let (a, b) = (Dht::start().unwrap(), Dht::start().unwrap());
+        let topic = crate::rooms::topic(&format!("TEST{}", now_unix()));
+        let port = 20000 + (now_unix() % 20000) as u16;
+        let t = Instant::now();
+        a.announce(&topic, port).expect("announced");
+        println!("announced in {:.1?}", t.elapsed());
+        let t = Instant::now();
+        let found = b.lookup(&topic);
+        println!("found {found:?} in {:.1?}", t.elapsed());
+        assert!(found.iter().any(|f| f.port() == port), "{found:?}");
+    }
+
+    /// Two PCs (two DHT clients on this one) become friends through BitTorrent's real DHT, and
+    /// an invite goes from one to the other: how long each step takes.
+    /// `cargo test -p pspconnect --lib -- --ignored real_dht_friends --nocapture`
+    #[test]
+    #[ignore]
+    fn real_dht_friends() {
+        let timing = Timing {
+            publish: Duration::from_secs(10),
+            circles: Duration::from_secs(60),
+            read_online: Duration::from_secs(3),
+            read_offline: Duration::from_secs(5),
+            read_pending: Duration::from_secs(5),
+            online_for: Duration::from_secs(40),
+            invite_for: Duration::from_secs(120),
+            soon: Duration::from_millis(200),
+            tick: Duration::from_millis(100),
+            ..Timing::default()
+        };
+        let t = Instant::now();
+        let (ana, ben, _, b) = ana_and_ben("real", [Dht::start().unwrap(), Dht::start().unwrap()], 120, timing);
+        println!("friends, both online, in {:.1?}", t.elapsed());
+        let t = Instant::now();
+        ana.send(Do::Presence { game: Some("BlazBlue".into()), hosting: true });
+        ana.send(Do::Invite { code: b.clone(), join: "PSPC-REAL".into() });
+        wait(&ben, 120, "Ben gets the invite", |s| s.synced.as_ref().is_some_and(|y| y.invites.iter().any(|i| i.join == "PSPC-REAL")));
+        println!("the invite arrived in {:.1?}", t.elapsed());
+        let t = Instant::now();
+        ben.send(Do::TurnOff);
+        wait(&ana, 120, "Ben offline", |s| friend(s, &b).is_some_and(|f| !f.online));
+        println!("offline seen in {:.1?}", t.elapsed());
+        ana.stop();
+        ben.stop();
     }
 }

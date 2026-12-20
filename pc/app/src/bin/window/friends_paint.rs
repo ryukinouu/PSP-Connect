@@ -8,8 +8,8 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu, MB_ICONINFORMATION, MB_ICONQUESTION,
-    MB_YESNO, MF_GRAYED, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu, MB_DEFBUTTON2, MB_ICONINFORMATION,
+    MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, MF_GRAYED, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 use windows::core::HSTRING;
 
@@ -254,6 +254,10 @@ pub fn clicked(hwnd: HWND, id: Hit) {
             if b.locked {
                 return about_pro(hwnd);
             }
+            // What the button says first, such as what listing a room shows to whom; "No" is the default.
+            if b.ask.as_ref().is_some_and(|q| !message(Some(hwnd), q, "PSP-Connect", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)) {
+                return;
+            }
             let code = code.clone();
             match b.act {
                 Act::Invite => {
@@ -269,6 +273,30 @@ pub fn clicked(hwnd: HWND, id: Hit) {
                 Act::Cancel => {
                     if message(Some(hwnd), &format!("Take {name} off your list? They can still add you."), "Friends", MB_YESNO | MB_ICONQUESTION) {
                         with_app(|a| a.friends_do(Do::Remove(code)));
+                    }
+                }
+                Act::List => {
+                    with_app(|a| a.friends_do(Do::ListRoom(true)));
+                }
+                Act::Unlist => {
+                    with_app(|a| a.friends_do(Do::ListRoom(false)));
+                }
+                Act::Lock => {
+                    with_app(|a| a.friends_do(Do::LockRoom(true)));
+                }
+                Act::Unlock => {
+                    with_app(|a| a.friends_do(Do::LockRoom(false)));
+                }
+                Act::Remove => {
+                    with_app(|a| a.friends_do(Do::RemovePlayer(code)));
+                }
+                Act::Join => {
+                    if super::leaving_friends_ok(hwnd) {
+                        with_app(|a| {
+                            a.send(Command::SetMode(Mode::Join(code)));
+                            a.page = false;
+                            a.redraw();
+                        });
                     }
                 }
             }
@@ -363,11 +391,7 @@ impl App {
     pub(super) fn pull_friends(&mut self) {
         let Some(f) = &self.friends else { return };
         let mut fs = f.poll();
-        let presence = (friends_view::playing(&self.st), friends_view::join_code(&self.st).is_some());
-        if self.presence.as_ref() != Some(&presence) {
-            f.send(Do::Presence { game: presence.0.clone(), hosting: presence.1 });
-            self.presence = Some(presence);
-        }
+        friends_view::tell(f, &self.st, &mut self.presence);
         self.toasts.extend(fs.toasts.drain(..));
         if fs.news > 0 {
             super::flash(self.hwnd);

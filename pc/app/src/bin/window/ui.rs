@@ -688,7 +688,7 @@ struct App {
     /// The Friends page is shown.
     page: bool,
     /// The game and hosting last told to friends.
-    presence: Option<(Option<String>, bool)>,
+    presence: Option<pspconnect::friends_view::Told>,
     /// Rows of the friends list scrolled past, how many rows there are and how many fit.
     scroll: usize,
     rows_total: usize,

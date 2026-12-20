@@ -38,7 +38,7 @@ struct Shell {
     st: Status,
     fst: FStatus,
     /// What the friends thread was last told: the game the PSP plays, and whether this PC hosts.
-    presence: Option<(Option<String>, bool)>,
+    presence: Option<friends_view::Told>,
     demo: Option<DemoStart>,
     /// Toasts the page has not taken yet.
     toasts: Vec<String>,
@@ -93,11 +93,7 @@ impl Shell {
         }
         let Some(f) = &self.friends else { return false };
         let mut fs = f.poll();
-        let presence = (friends_view::playing(&self.st), friends_view::join_code(&self.st).is_some());
-        if self.presence.as_ref() != Some(&presence) {
-            f.send(Do::Presence { game: presence.0.clone(), hosting: presence.1 });
-            self.presence = Some(presence);
-        }
+        friends_view::tell(f, &self.st, &mut self.presence);
         self.toasts.extend(fs.toasts.drain(..));
         let news = fs.news > 0;
         self.fst = fs;
@@ -222,6 +218,15 @@ enum FriendsDo {
     Remove { code: String },
     DismissInvite { id: String },
     DismissAsk { from: String },
+    /// List this PC's room (the page asked first), or stop listing it.
+    List,
+    Unlist,
+    Lock,
+    Unlock,
+    /// Remove a player from this PC's room.
+    RemovePlayer { name: String },
+    /// Join an open room found for the PSP's game.
+    Join { code: String },
 }
 
 #[tauri::command]
@@ -238,6 +243,12 @@ fn friends_do(shell: State<Shared>, action: FriendsDo) {
         FriendsDo::Remove { code } => Do::Remove(code),
         FriendsDo::DismissInvite { id } => Do::DismissInvite(id),
         FriendsDo::DismissAsk { from } => Do::DismissAsk(from),
+        FriendsDo::List => Do::ListRoom(true),
+        FriendsDo::Unlist => Do::ListRoom(false),
+        FriendsDo::Lock => Do::LockRoom(true),
+        FriendsDo::Unlock => Do::LockRoom(false),
+        FriendsDo::RemovePlayer { name } => Do::RemovePlayer(name),
+        FriendsDo::Join { code } => return shell.send(Command::SetMode(Mode::Join(code))),
     };
     shell.friends_do(d);
 }

@@ -149,6 +149,10 @@ async fn manage(code: JoinCode, name: String, shared: Arc<Shared>) {
                     return;
                 }
                 let why = match reason {
+                    quinn::ConnectionError::ApplicationClosed(c) if c.error_code == wire::CLOSE_REMOVED.into() => {
+                        set(&shared, JoinState::Refused(format!("{} removed you from the room", live.host)));
+                        return;
+                    }
                     quinn::ConnectionError::ApplicationClosed(c) => String::from_utf8_lossy(&c.reason).into_owned(),
                     quinn::ConnectionError::TimedOut => "the host stopped answering".into(),
                     other => other.to_string(),
@@ -216,6 +220,7 @@ async fn connect_one(addr: SocketAddr, config: quinn::ClientConfig, name: &str, 
         ))),
         wire::WRONG_VERSION => Err(Fail::Refused(format!("{host} has another version of PSP-Connect"))),
         wire::FULL => Err(Fail::Retry(format!("{host}'s game is full"))),
+        wire::REMOVED => Err(Fail::Refused(format!("{host} removed you from the room"))),
         other => Err(Fail::Retry(format!("{host} answered {other}"))),
     }
 }

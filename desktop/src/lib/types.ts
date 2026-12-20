@@ -41,7 +41,7 @@ export interface Connected {
   chat: Said[]
 }
 
-export type Act = 'Invite' | 'Ask' | 'Cancel'
+export type Act = 'Invite' | 'Ask' | 'Cancel' | 'List' | 'Unlist' | 'Lock' | 'Unlock' | 'Remove' | 'Join'
 
 export interface FriendButton {
   label: string
@@ -49,6 +49,8 @@ export interface FriendButton {
   primary: boolean
   /** Needs Raven Suite Pro, which this PC does not have. */
   locked: boolean
+  /** Asked first (No the default): the button acts only on Yes. */
+  ask: string | null
 }
 
 export interface Person {
@@ -139,3 +141,9 @@ export type FriendsDo =
   | { what: 'Remove'; code: string }
   | { what: 'DismissInvite'; id: string }
   | { what: 'DismissAsk'; from: string }
+  | { what: 'List' }
+  | { what: 'Unlist' }
+  | { what: 'Lock' }
+  | { what: 'Unlock' }
+  | { what: 'RemovePlayer'; name: string }
+  | { what: 'Join'; code: string }

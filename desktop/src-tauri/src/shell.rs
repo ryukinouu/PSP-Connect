@@ -99,7 +99,7 @@ pub struct Snapshot {
     /// Copy buttons copy.
     pub join_code: Option<String>,
     pub friend_code: Option<String>,
-    /// What Raven Suite Pro adds to friends, and how it gets onto this PC, for the dialog about it.
+    /// What Raven Suite Pro adds, and how it gets onto this PC, for the dialog about it.
     pub pro_note: &'static str,
     pub pro_how: &'static str,
     /// The last paragraph of the About dialog.
@@ -211,7 +211,7 @@ mod tests {
     /// and text that goes through as JSON.
     #[test]
     fn every_demo_screen_has_a_snapshot() {
-        assert_eq!(screens().len(), 23);
+        assert_eq!(screens().len(), 25);
         for screen in screens() {
             for os in [Os::Linux, Os::Macos, Os::Windows] {
                 let s = snapshot(screen, os);
