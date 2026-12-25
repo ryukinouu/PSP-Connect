@@ -257,7 +257,7 @@ jobs:
           if-no-files-found: error
           path: out/PSP-Connect-macos.zip
 
-  # A tag v1.1.0 puts the two files into connect-v1.1.0 in the private raven-suite-pro-releases,
+  # A tag v1.1.0 puts the two files into connect-v1.1.0 in raven-suite-pro-releases,
   # which is where Raven Suite takes the Pro version from. The release is there already, with
   # the Windows program. A file it has already (uploaded by hand) is left as it is, and a draft
   # is published now that it is whole.

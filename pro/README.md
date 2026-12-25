@@ -36,7 +36,7 @@ After the base version's release `connect-vX.Y.Z` is in `ryukinouu/raven-suite-r
 PSP's files come from it):
 
 1. Build on Windows (`.\build.ps1 pc`) and sign `out\PC\PSP-Connect.exe`.
-2. Make the release a draft in the private `ryukinouu/raven-suite-pro-releases`:
+2. Make the release a draft in `ryukinouu/raven-suite-pro-releases`:
    `gh release create connect-vX.Y.Z out/PC/PSP-Connect.exe --repo ryukinouu/raven-suite-pro-releases --title "PSP-Connect X.Y.Z Pro" --notes-file release-notes/vX.Y.Z.md --draft`
 3. Push the tag `vX.Y.Z` to this repository. `.github/workflows/pro-release.yml` builds and
    tests the Linux and macOS programs, adds them to the draft and publishes it. It needs the
