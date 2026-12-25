@@ -127,7 +127,7 @@ Only rooms that answer are shown: a room that closed is gone at once. While frie
 chosen for friends is also the one a host or a joiner shows the other PCs.
 
 `pc/app/src/rooms.rs` and `pc/tunnel/src/ask.rs` are the shared parts, and the friends thread
-(`pc/app/src/friends.rs`) lists the room; finding rooms is in the Pro version's own files. Through the
+(`pc/app/src/friends.rs`) lists the room; finding rooms is in the Pro version's own files, in [`pro/`](pro/README.md). Through the
 real DHT on this PC, an announce took 5 seconds and another DHT client found it 2.8 seconds later
 (`cargo test -p pspconnect --lib -- --ignored real_dht_rooms --nocapture`). Find players has run
 between programs on one PC, not yet between two homes.

@@ -34,6 +34,9 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: The base version (pro/ is left out)
+        shell: bash
+        run: rm -rf pro
       # A tag v0.5.0 builds version 0.5.0, which the engine (pc/Cargo.toml) and the window
       # (package.json, Cargo.toml and tauri.conf.json in desktop/) have to say too.
       - name: Version
@@ -104,6 +107,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - name: The base version (pro/ is left out)
+        shell: bash
+        run: rm -rf pro
       # What Tauri 2 builds against (WebKitGTK 4.1, GTK 3), and Xvfb to start the app in.
       - name: System packages
         run: |
@@ -181,6 +187,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: The base version (pro/ is left out)
+        shell: bash
+        run: rm -rf pro
       - uses: actions/download-artifact@v4
         with:
           name: psp-files
