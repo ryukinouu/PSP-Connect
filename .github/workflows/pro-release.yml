@@ -2,7 +2,7 @@ name: Pro release
 
 # Builds PSP-Connect's Pro version for Linux (an AppImage) and macOS (one app for Apple silicon
 # and Intel) with the files of pro/ built in, runs the tests on both, and for a tag v1.1.0 puts
-# the two files into the release connect-v1.1.0 in the private
+# the two files into the release connect-v1.1.0 in
 # ryukinouu/raven-suite-pro-releases, next to the Windows program, which is put there by hand
 # first (pro/README.md). With the secret RELEASES_TOKEN that release may still be a draft, and
 # is published once it has every file; without the secret the two files stay with the run.
